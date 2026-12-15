@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
   <title>Communications Assistant</title>
   <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
   <link rel="stylesheet" href="./pane.css" />
@@ -13,10 +14,13 @@
       <div class="logo" aria-hidden="true">CA</div>
       <h1 class="title">Communications Assistant</h1>
     </div>
-    <button class="infoBtn" aria-label="Assistant help" title="Open help">ℹ️</button>
+    <div class="header-actions">
+      <button type="button" id="btnSettings" class="infoBtn" aria-label="Settings" title="Settings">⚙️</button>
+      <button type="button" id="btnHelp" class="infoBtn" aria-label="Assistant help" title="Open help">ℹ️</button>
+    </div>
   </header>
 
-  <section class="card" id="sentimentContent" aria-live="polite">
+  <section class="card" id="sentimentContent" aria-label="Email analysis">
     <div class="row"><strong>Sentiment</strong><span id="sentiment" class="muted">—</span></div>
     <div class="row"><strong>Intention</strong><span id="intention" class="muted">—</span></div>
     <div class="row">
@@ -29,27 +33,73 @@
   </section>
 
   <section class="card actions" aria-label="Quick actions">
-    <button id="btnQuickReply" class="primary">Quick Reply</button>
-    <small class="hint">Opens a reply-all with a suggested draft.</small>
-    <section class="card chatbot-card">
-    <div class="chat-header">
+    <button type="button" id="btnQuickReply" class="primary" disabled>Quick Reply</button>
+    <small id="actionHint" class="hint">Opens a reply-all with a suggested draft.</small>
+    <details id="chatDetails" class="card chatbot-card">
+      <summary class="chat-header">
         <strong>Chat Assistant</strong>
-        <button id="toggleChatBtn" class="toggle-button" aria-expanded="false" aria-controls="chatContent">
         <span class="arrow-down" aria-hidden="true">▼</span>
-        </button>
-    </div>
-    <div id="chatContent" class="chat-content hidden">
-        <div id="chatHistory" class="chat-history">
-        </div>
+      </summary>
+      <div id="chatContent" class="chat-content">
+        <div id="chatHistory" class="chat-history" aria-live="polite"></div>
         <div class="chat-input-area">
-        <input type="text" id="chatInput" placeholder="Ask a question..." aria-label="Chat input">
-        <button id="chatSendBtn" class="primary" title="Send message">Send</button>
+          <input type="text" id="chatInput" placeholder="Ask a question..." aria-label="Chat input" />
+          <button type="button" id="chatSendBtn" class="primary" title="Send message">Send</button>
         </div>
-    </div>
-    </section>
+      </div>
+    </details>
   </section>
 
-  <div id="responseContainer" class="response" role="region" aria-label="Suggested reply"></div>
+  <div id="undoBar" class="card undo-bar hidden" role="region" aria-label="Undo last draft edit">
+    <span>Draft updated in place.</span>
+    <button type="button" id="btnUndoDraft" class="ghost">Undo</button>
+  </div>
+
+  <div id="responseContainer" class="response" role="status" aria-label="Suggested reply"></div>
+
+  <p class="sr-only">Screen reader status announcements</p>
+  <div id="statusLive" class="sr-only" aria-live="polite" role="status"></div>
+
+  <dialog id="helpDialog" class="dialog" aria-labelledby="helpDialogTitle">
+    <h2 id="helpDialogTitle">Communications Assistant</h2>
+    <ul class="help-list">
+      <li><strong>Pin the pane:</strong> Click the pushpin icon in the Outlook task pane header so it stays open as you move between emails or drafts.</li>
+      <li><strong>In-place editing:</strong> In Compose or Reply mode, use <em>Generate Draft</em> or the Chat Assistant to edit the email body and subject directly in place while preserving quoted threads.</li>
+      <li><strong>Quick Reply:</strong> In Read mode, click <em>Quick Reply</em> to open a reply draft, then continue editing in place once composing.</li>
+      <li><strong>Undo:</strong> Click <em>Undo</em> after any in-place edit to restore the previous body and subject.</li>
+    </ul>
+    <div class="dialog-actions">
+      <button type="button" id="btnCloseHelp" class="primary">Close</button>
+    </div>
+  </dialog>
+
+  <dialog id="settingsDialog" class="dialog" aria-labelledby="settingsDialogTitle">
+    <h2 id="settingsDialogTitle">Assistant Settings</h2>
+    <p class="hint">Local overrides saved in this browser. For production deployments, use a backend proxy instead of a client-side API key.</p>
+    <form id="settingsForm" class="settings-form">
+      <label class="field">
+        <span>Gemini API Key</span>
+        <input type="password" id="settingApiKey" autocomplete="off" placeholder="AIza..." />
+      </label>
+      <label class="field">
+        <span>Gemini Model</span>
+        <input type="text" id="settingModel" placeholder="gemini-4-hydrogen" />
+      </label>
+      <label class="field">
+        <span>Proxy Endpoint URL (optional, recommended for prod)</span>
+        <input type="url" id="settingProxyUrl" placeholder="https://your-proxy.example.com/api/interactions" />
+      </label>
+      <label class="field">
+        <span>Custom Backend Endpoint URL (optional)</span>
+        <input type="url" id="settingCustomUrl" placeholder="https://your-server.example.com/analyze" />
+      </label>
+      <div class="dialog-actions">
+        <button type="button" id="btnResetSettings" class="ghost">Reset</button>
+        <button type="button" id="btnCloseSettings" class="ghost">Cancel</button>
+        <button type="submit" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
 
   <script src="./pane.js"></script>
 </body>
