@@ -193,12 +193,13 @@
 
   /**
    * Read a config value from local overrides or loaded config.json.
+   * Local overrides (including explicit empty strings saved from Settings) take precedence.
    * @param {string} key
    * @returns {any}
    */
   function getVar(key) {
     const overrides = loadLocalSettings();
-    if (Object.prototype.hasOwnProperty.call(overrides, key) && overrides[key] !== undefined && overrides[key] !== "") {
+    if (Object.prototype.hasOwnProperty.call(overrides, key) && overrides[key] !== undefined) {
       return overrides[key];
     }
     if (configMap.has(key)) {
@@ -227,22 +228,24 @@
 
   /**
    * Persist local user settings overrides to localStorage.
+   * Passing an empty object clears all overrides and restores config.json defaults.
    * @param {Object<string, any>} settings
    */
   function saveLocalSettings(settings) {
     try {
       if (typeof root.localStorage === "undefined") return;
+      const entries = Object.entries(settings || {});
+      if (entries.length === 0) {
+        root.localStorage.removeItem(SETTINGS_STORAGE_KEY);
+        return;
+      }
       const cleaned = {};
-      for (const [k, v] of Object.entries(settings)) {
-        if (typeof v === "string" && v.trim() !== "") {
+      for (const [k, v] of entries) {
+        if (typeof v === "string") {
           cleaned[k] = v.trim();
         }
       }
-      if (Object.keys(cleaned).length === 0) {
-        root.localStorage.removeItem(SETTINGS_STORAGE_KEY);
-      } else {
-        root.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(cleaned));
-      }
+      root.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(cleaned));
     } catch (err) {
       log(`Failed to save local settings: ${err?.message || err}`);
     }
@@ -1279,7 +1282,24 @@
      ============================ */
 
   /**
-   * Apply Office theme colors onto CSS custom properties while preserving card surface contrast.
+   * Detect whether a CSS hex color (#rgb or #rrggbb) is dark by relative luminance.
+   * @param {string} hexColor
+   * @returns {boolean|null}
+   */
+  function isDarkHexColor(hexColor) {
+    const hex = String(hexColor || "").trim().replace(/^#/, "");
+    if (!/^[0-9a-f]{3}$|^[0-9a-f]{6}$/i.test(hex)) return null;
+    const full = hex.length === 3 ? hex.split("").map((c) => c + c).join("") : hex;
+    const r = parseInt(full.slice(0, 2), 16) / 255;
+    const g = parseInt(full.slice(2, 4), 16) / 255;
+    const b = parseInt(full.slice(4, 6), 16) / 255;
+    const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    return luminance < 0.5;
+  }
+
+  /**
+   * Apply Office theme colors onto CSS custom properties while preserving card surface contrast
+   * and synchronizing CSS color-scheme so light-dark() tokens match Outlook's theme.
    * @param {Object} theme
    */
   function applyOfficeThemeVars(theme) {
@@ -1287,7 +1307,12 @@
     try {
       const rootStyle = document.documentElement.style;
       if (theme.bodyBackgroundColor && String(theme.bodyBackgroundColor).trim()) {
-        rootStyle.setProperty("--bg", theme.bodyBackgroundColor.trim());
+        const bg = theme.bodyBackgroundColor.trim();
+        rootStyle.setProperty("--bg", bg);
+        const dark = isDarkHexColor(bg);
+        if (dark !== null) {
+          rootStyle.colorScheme = dark ? "dark" : "light";
+        }
       }
       if (theme.bodyForegroundColor && String(theme.bodyForegroundColor).trim()) {
         rootStyle.setProperty("--text", theme.bodyForegroundColor.trim());
