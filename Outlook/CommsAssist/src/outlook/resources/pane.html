@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
   <title>Communications Assistant</title>
   <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
   <link rel="stylesheet" href="./pane.css" />
@@ -11,45 +12,107 @@
   <header class="header" role="banner">
     <div class="brand">
       <div class="logo" aria-hidden="true">CA</div>
-      <h1 class="title">Communications Assistant</h1>
-    </div>
-    <button class="infoBtn" aria-label="Assistant help" title="Open help">ℹ️</button>
-  </header>
-
-  <section class="card" id="sentimentContent" aria-live="polite">
-    <div class="row"><strong>Sentiment</strong><span id="sentiment" class="muted">—</span></div>
-    <div class="row"><strong>Intention</strong><span id="intention" class="muted">—</span></div>
-    <div class="row">
-      <strong>Urgency</strong>
-      <div class="urgencyGroup">
-        <span id="urgencyIndicator" class="urgency-indicator unknown" aria-hidden="true"></span>
-        <span id="urgency" class="muted">—</span>
+      <div class="brand-text">
+        <h1 class="title">Communications Assistant</h1>
+        <span id="modeBadge" class="mode-badge mode-idle">Standby</span>
       </div>
     </div>
-  </section>
+    <div class="header-actions">
+      <button type="button" id="btnSettings" class="icon-btn" aria-label="Configure Gemini API settings" title="Settings">⚙</button>
+      <button type="button" id="btnHelp" class="icon-btn" aria-label="Assistant help" title="Help">?</button>
+    </div>
+  </header>
 
-  <section class="card actions" aria-label="Quick actions">
-    <button id="btnQuickReply" class="primary">Quick Reply</button>
-    <small class="hint">Opens a reply-all with a suggested draft.</small>
-    <section class="card chatbot-card">
-    <div class="chat-header">
-        <strong>Chat Assistant</strong>
-        <button id="toggleChatBtn" class="toggle-button" aria-expanded="false" aria-controls="chatContent">
-        <span class="arrow-down" aria-hidden="true">▼</span>
-        </button>
-    </div>
-    <div id="chatContent" class="chat-content hidden">
-        <div id="chatHistory" class="chat-history">
+  <main>
+    <section class="card" id="sentimentContent" aria-label="Email analysis">
+      <div class="row"><strong>Sentiment</strong><span id="sentiment" class="muted">—</span></div>
+      <div class="row"><strong>Intention</strong><span id="intention" class="muted">—</span></div>
+      <div class="row">
+        <strong>Urgency</strong>
+        <div class="urgencyGroup">
+          <span id="urgencyIndicator" class="urgency-indicator unknown" aria-hidden="true"></span>
+          <span id="urgency" class="muted">—</span>
         </div>
-        <div class="chat-input-area">
-        <input type="text" id="chatInput" placeholder="Ask a question..." aria-label="Chat input">
-        <button id="chatSendBtn" class="primary" title="Send message">Send</button>
-        </div>
-    </div>
+      </div>
     </section>
-  </section>
 
-  <div id="responseContainer" class="response" role="region" aria-label="Suggested reply"></div>
+    <section class="card actions" aria-label="Quick actions">
+      <div class="action-buttons">
+        <button type="button" id="btnQuickReply" class="primary" disabled>Quick Reply</button>
+        <button type="button" id="btnSecondaryAction" class="ghost hidden">Reply All</button>
+      </div>
+      <small id="actionHint" class="hint">Select an email or open a draft to begin.</small>
+    </section>
+
+    <div id="undoBar" class="card undo-bar hidden" role="region" aria-label="Draft history">
+      <span>Draft updated in place.</span>
+      <button type="button" id="btnUndoDraft" class="ghost">Undo</button>
+    </div>
+
+    <div id="responseContainer" class="response" role="status">Initializing Communications Assistant…</div>
+
+    <details id="chatDetails" class="card chatbot-card">
+      <summary class="chat-header">
+        <strong>Chat Assistant</strong>
+        <span class="arrow-down" aria-hidden="true">▼</span>
+      </summary>
+      <div id="chatContent" class="chat-content">
+        <div class="chat-toolbar">
+          <span class="hint">Ask questions or request draft edits</span>
+          <button type="button" id="btnClearChat" class="text-btn">Clear</button>
+        </div>
+        <div id="chatHistory" class="chat-history" aria-live="polite"></div>
+        <div class="chat-input-area">
+          <input type="text" id="chatInput" placeholder="Ask a question or edit the draft…" aria-label="Chat message" />
+          <button type="button" id="chatSendBtn" class="primary">Send</button>
+        </div>
+      </div>
+    </details>
+  </main>
+
+  <p class="sr-only">Screen reader status announcements</p>
+  <div id="statusLive" class="sr-only" aria-live="polite" role="status"></div>
+
+  <dialog id="helpDialog" class="dialog" aria-labelledby="helpDialogTitle">
+    <h2 id="helpDialogTitle">Communications Assistant Help</h2>
+    <ul class="help-list">
+      <li><strong>Keep the pane open (Pinning):</strong> Click the pushpin icon in the top-right of the Outlook task pane. The pane will stay open and automatically refresh as you switch between emails or drafts. (Outlook pins Read and Compose panes separately.)</li>
+      <li><strong>In-place editing (Compose Mode):</strong> When replying, forwarding, or composing a new email, use <em>Generate / Improve Draft</em>, <em>Polish &amp; Shorten</em>, or the Chat Assistant to edit the email body and subject directly in place while keeping any quoted thread intact.</li>
+      <li><strong>Quick Reply (Read Mode):</strong> Received emails are read-only in Outlook. Use <em>Quick Reply</em> or <em>Reply All</em> to open a reply draft, then continue editing in place in the pinned Compose pane.</li>
+      <li><strong>Undo:</strong> After any in-place draft change, click <em>Undo</em> to restore the previous body and subject.</li>
+    </ul>
+    <div class="dialog-actions">
+      <button type="button" id="btnCloseHelp" class="primary">Close</button>
+    </div>
+  </dialog>
+
+  <dialog id="settingsDialog" class="dialog" aria-labelledby="settingsDialogTitle">
+    <h2 id="settingsDialogTitle">Assistant Settings</h2>
+    <p class="hint">Local overrides saved in this browser. For production deployments, use a backend proxy instead of a client-side API key.</p>
+    <form id="settingsForm" class="settings-form">
+      <label class="field">
+        <span>Gemini API Key</span>
+        <input type="password" id="settingApiKey" autocomplete="off" placeholder="AIza…" />
+      </label>
+      <label class="field">
+        <span>Gemini Model</span>
+        <input type="text" id="settingModel" placeholder="gemini-4-hydrogen" />
+      </label>
+      <label class="field">
+        <span>Proxy Endpoint URL (optional, recommended for prod)</span>
+        <input type="url" id="settingProxyUrl" placeholder="https://your-proxy.example.com/api/interactions" />
+      </label>
+      <label class="field">
+        <span>Custom Backend Endpoint URL (optional)</span>
+        <input type="url" id="settingCustomUrl" placeholder="https://your-server.example.com/analyze" />
+      </label>
+      <div class="dialog-actions">
+        <button type="button" id="btnResetSettings" class="ghost">Reset</button>
+        <button type="button" id="btnCloseSettings" class="ghost">Cancel</button>
+        <button type="submit" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
 
   <script src="./pane.js"></script>
 </body>

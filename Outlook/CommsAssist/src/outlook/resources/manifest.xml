@@ -7,14 +7,14 @@
   xsi:type="MailApp">
 
   <Id>CD3A3C77-BFD4-471D-9B09-7DACD892D3C4</Id>
-  <Version>1.0.0.0</Version>
+  <Version>2.0.0.0</Version>
   <ProviderName>Your Company</ProviderName>
   <DefaultLocale>en-US</DefaultLocale>
   <DisplayName DefaultValue="Communications Assistant" />
-  <Description DefaultValue="Communications Assistant for Outlook" />
+  <Description DefaultValue="AI-powered Communications Assistant for Outlook (Read and Compose)" />
   <IconUrl DefaultValue="https://localhost:3000/icon-32.png" />
-  <HighResolutionIconUrl DefaultValue="https://localhost:3000/icon-32.png" />
-  <SupportUrl DefaultValue="https://www.microsoft.com/"/>
+  <HighResolutionIconUrl DefaultValue="https://localhost:3000/icon-80.png" />
+  <SupportUrl DefaultValue="https://www.microsoft.com/" />
   <Hosts>
     <Host Name="Mailbox" />
   </Hosts>
@@ -27,14 +27,19 @@
   <FormSettings>
     <Form xsi:type="ItemRead">
       <DesktopSettings>
-        <SourceLocation DefaultValue="https://localhost:3000/" />
+        <SourceLocation DefaultValue="https://localhost:3000/pane.html" />
         <RequestedHeight>250</RequestedHeight>
+      </DesktopSettings>
+    </Form>
+    <Form xsi:type="ItemEdit">
+      <DesktopSettings>
+        <SourceLocation DefaultValue="https://localhost:3000/pane.html" />
       </DesktopSettings>
     </Form>
   </FormSettings>
   <Permissions>ReadWriteItem</Permissions>
   <Rule xsi:type="RuleCollection" Mode="Or">
-    <Rule xsi:type="ItemIs" ItemType="Message" FormType="Read" />
+    <Rule xsi:type="ItemIs" ItemType="Message" FormType="ReadOrEdit" />
   </Rule>
   <VersionOverrides xmlns="http://schemas.microsoft.com/office/mailappversionoverrides"
     xsi:type="VersionOverridesV1_0">
@@ -52,20 +57,21 @@
             <ExtensionPoint xsi:type="MessageReadCommandSurface">
               <OfficeTab id="TabDefault">
                 <Group id="groupRead">
-                  <Label resid="groupReadLabel"/>
+                  <Label resid="groupReadLabel" />
                   <Control xsi:type="Button" id="btnOpenPaneRead">
-                    <Label resid="btnOpenPaneReadLabel"/>
+                    <Label resid="btnOpenPaneReadLabel" />
                     <Supertip>
-                      <Title resid="btnOpenPaneReadLabel"/>
-                      <Description resid="btnOpenPaneReadDescription"/>
+                      <Title resid="btnOpenPaneReadLabel" />
+                      <Description resid="btnOpenPaneReadDescription" />
                     </Supertip>
                     <Icon>
-                      <bt:Image size="16" resid="residIcon16"/>
-                      <bt:Image size="32" resid="residIcon32"/>
-                      <bt:Image size="80" resid="residIcon80"/>
-                    </Icon>                    
+                      <bt:Image size="16" resid="residIcon16" />
+                      <bt:Image size="32" resid="residIcon32" />
+                      <bt:Image size="80" resid="residIcon80" />
+                    </Icon>
                     <Action xsi:type="ShowTaskpane">
                       <SourceLocation resid="residTaskPaneUrl" />
+                      <SupportsPinning>true</SupportsPinning>
                     </Action>
                   </Control>
                 </Group>
@@ -75,20 +81,21 @@
             <ExtensionPoint xsi:type="MessageComposeCommandSurface">
               <OfficeTab id="TabDefault">
                 <Group id="groupCompose">
-                  <Label resid="groupComposeLabel"/>
+                  <Label resid="groupComposeLabel" />
                   <Control xsi:type="Button" id="btnOpenPaneCompose">
-                    <Label resid="btnOpenPaneComposeLabel"/>
+                    <Label resid="btnOpenPaneComposeLabel" />
                     <Supertip>
-                      <Title resid="btnOpenPaneComposeLabel"/>
-                      <Description resid="btnOpenPaneComposeDescription"/>
+                      <Title resid="btnOpenPaneComposeLabel" />
+                      <Description resid="btnOpenPaneComposeDescription" />
                     </Supertip>
                     <Icon>
-                      <bt:Image size="16" resid="residIcon16"/>
-                      <bt:Image size="32" resid="residIcon32"/>
-                      <bt:Image size="80" resid="residIcon80"/>
-                    </Icon>                    
+                      <bt:Image size="16" resid="residIcon16" />
+                      <bt:Image size="32" resid="residIcon32" />
+                      <bt:Image size="80" resid="residIcon80" />
+                    </Icon>
                     <Action xsi:type="ShowTaskpane">
                       <SourceLocation resid="residTaskPaneUrl" />
+                      <SupportsPinning>true</SupportsPinning>
                     </Action>
                   </Control>
                 </Group>
@@ -108,14 +115,14 @@
           <bt:Url id="residTaskPaneUrl" DefaultValue="https://localhost:3000/pane.html" />
         </bt:Urls>
         <bt:ShortStrings>
-          <bt:String id="groupReadLabel" DefaultValue="Smart Assist"/>
-          <bt:String id="btnOpenPaneReadLabel" DefaultValue="Open Smart Pane"/>
-          <bt:String id="groupComposeLabel" DefaultValue="Smart Assist"/>
-          <bt:String id="btnOpenPaneComposeLabel" DefaultValue="Open Smart Pane"/>          
+          <bt:String id="groupReadLabel" DefaultValue="Smart Assist" />
+          <bt:String id="btnOpenPaneReadLabel" DefaultValue="Communications Assistant" />
+          <bt:String id="groupComposeLabel" DefaultValue="Smart Assist" />
+          <bt:String id="btnOpenPaneComposeLabel" DefaultValue="Communications Assistant" />
         </bt:ShortStrings>
         <bt:LongStrings>
-          <bt:String id="btnOpenPaneReadDescription" DefaultValue="Opens a task pane with Smart Assistant features."/>
-          <bt:String id="btnOpenPaneComposeDescription" DefaultValue="Opens a task pane with Smart Assistant features."/>
+          <bt:String id="btnOpenPaneReadDescription" DefaultValue="Analyze emails and draft replies with Gemini AI. Pin the pane to keep it open across messages." />
+          <bt:String id="btnOpenPaneComposeDescription" DefaultValue="Draft and edit emails in place with Gemini AI. Pin the pane to keep it open across drafts." />
         </bt:LongStrings>
       </Resources>
     </VersionOverrides>

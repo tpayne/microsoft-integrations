@@ -27,1461 +27,2125 @@
     <section>
         <article>
             <pre class="prettyprint source linenums"><code>/**
- * pane.js — CommsAssist (complete file)
- * - Preserves JSDoc.
- * - Robustly handles tool_code wrappers, print/setDraftBody variants, html_content/newHtmlContent/body fields.
- * - Extracts HTML from groundingMetadata.searchEntryPoint.renderedContent when present.
- * - Applies HTML via setAsync when available; falls back to opening compose window. (FALLBACK RETAINED)
- * - Includes applyAssistantHtmlFromText helper and uses it in fallback branches.
+ * pane.js — Communications Assistant for Outlook (v2.0)
  *
- * Security: move API keys to a server-side proxy for production and replace sanitizeHtml with DOMPurify.
+ * Key capabilities:
+ * - Pinnable ("sticky") task pane support via Office.EventType.ItemChanged with
+ *   per-item state reset and in-flight request cancellation.
+ * - Accurate Read vs. Compose mode detection (using body.setAsync capability
+ *   rather than the non-existent MailboxEnums.ItemType.MessageCompose).
+ * - True in-place editing in Compose mode (replies, forwards, and new drafts)
+ *   via item.body.setAsync and item.subject.setAsync, preserving quoted threads
+ *   and never opening duplicate compose windows.
+ * - Modern Gemini Interactions API (v1/interactions, gemini-4-hydrogen) with
+ *   x-goog-api-key header auth, native JSON Schema function calling
+ *   (setDraftBody, setSubject), and single-call structured email triage.
+ * - Defense-in-depth HTML sanitization (native Sanitizer API when available,
+ *   DOMParser allowlist walker fallback).
+ *
+ * Security note: For production deployments, configure `proxy_gen_endpoint` to
+ * route requests through a backend service rather than placing a Gemini API key
+ * in browser-accessible config.json or localStorage.
  */
 
-/* ============================
-   JSDoc typedefs
-   ============================ */
+(function initCommsAssist(root) {
+  "use strict";
 
-/**
- * @typedef {Object} NormalizedResult
- * @property {string} [text]
- * @property {{name:string, args:any}} [functionCall]
- */
+  /* ============================
+     Constants &amp; State
+     ============================ */
 
-/* ============================
-   Config / State / Constants
-   ============================ */
+  const DEFAULT_INTERACTIONS_ENDPOINT = "https://generativelanguage.googleapis.com/v1/interactions";
+  const DEFAULT_MODEL = "gemini-4-hydrogen";
+  const DEFAULT_PROXY_ENDPOINT = "";
+  const REQUEST_TIMEOUT_MS = 60000;
+  const DEFAULT_MAX_ATTEMPTS = 4;
+  const CHAT_HISTORY_DOM_CAP = 50;
+  const CHAT_MEMORY_TURNS = 10;
+  const SETTINGS_STORAGE_KEY = "commsassist_settings_v2";
 
-/** @type {Map&lt;string, any>} */
-const configMap = new Map();
-/** @type {string} */
-let draft = "";
-/** @type {{ lastBackup: string | null }} */
-const composeBackupStore = { lastBackup: null };
-const HISTORY_CAP = 50;
-const DEFAULT_PROXY_ENDPOINT = "/api/gen";
-const REQUEST_TIMEOUT_MS = 60000;
-const DEFAULT_MAX_ATTEMPTS = 6;
+  const FALLBACK_CHAT_SYSTEM_PROMPT =
+    "You are a Communications Assistant embedded in Microsoft Outlook. " +
+    "Help the user understand emails and draft or refine replies concisely. " +
+    "When the user asks to write, rewrite, shorten, expand, translate, polish, fix, or change the tone or content of the email draft, " +
+    "you MUST call the `setDraftBody` tool with clean HTML body fragment content (e.g. &lt;p>...&lt;/p>, &lt;ul>&lt;li>...&lt;/li>&lt;/ul>) " +
+    "without &lt;html> or &lt;body> wrapper tags and without repeating the quoted original thread. " +
+    "If the user asks to change the subject line, also call `setSubject`. " +
+    "For general questions, answer directly in plain text without calling `setDraftBody`.";
 
-/* ============================
-   System instruction (strict JSON-on-edit)
-   ============================ */
+  const FALLBACK_HELPDESK_PROMPT =
+    "You are a professional Communications Assistant embedded in Microsoft Outlook. " +
+    "Draft a clear, helpful, empathetic, and concise email reply appropriate to the sender's tone and request. " +
+    "Use bulleted or numbered lists for multi-step guidance and &lt;strong> for key emphasis. " +
+    "Never invent facts not supported by the email context. " +
+    "Call `setDraftBody` with clean HTML body fragment content without &lt;html> or &lt;body> wrapper tags.";
 
-/**
- * System instruction that asks the model to return exact JSON for edits.
- * @type {string}
- */
-const editSystemInstruction =
-  "You are an assistant embedded in a client. Your primary task is to answer user questions." +
-  "The current draft and original email context are provided for your reference, but **DO NOT** mention them unless asked to edit them." +
-  "**STRICT RULE:** You MUST call the `setDraftBody` tool with the modified HTML content ONLY IF the user's query explicitly asks you to **change**, **edit**, **summarize**, **rewrite**, or **modify** the content. " +
-  "For all general queries (e.g., 'What is the date?', 'Who is the sender?'), you must return a plain text response and **NEVER** use the `setDraftBody` tool.";
+  const FALLBACK_ANALYSIS_PROMPT =
+    "You are an expert email triage analyst. " +
+    "Classify the email's sentiment (Positive, Neutral, or Negative), " +
+    "urgency (High, Medium, or Low), and intention " +
+    "(Requesting Help, Providing Information, IT Issue, HR Query, Customer Request, or Other). " +
+    "Return ONLY valid JSON matching the requested schema.";
 
-/* ============================
-   Utilities
-   ============================ */
+  /** Safe HTML elements permitted in generated email fragments. */
+  const SAFE_EMAIL_TAGS = new Set([
+    "p",
+    "br",
+    "div",
+    "span",
+    "b",
+    "strong",
+    "i",
+    "em",
+    "u",
+    "s",
+    "ul",
+    "ol",
+    "li",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "blockquote",
+    "pre",
+    "code",
+    "hr",
+    "a",
+    "table",
+    "thead",
+    "tbody",
+    "tr",
+    "th",
+    "td",
+  ]);
 
-/**
- * Small debug logger that swallows errors when console is unavailable.
- * @param {string} msg
- */
-function log(msg) {
-  try { console.log(`[DEBUG] ${msg}`); } catch (e) { /* swallow console error */ }
-}
+  /** Safe HTML attributes permitted per tag (or global). */
+  const SAFE_EMAIL_ATTRS = new Set(["href", "title", "colspan", "rowspan"]);
 
-/**
- * Read a config value previously loaded into configMap.
- * @param {string} key
- * @returns {any}
- */
-function getVar(key) {
-  if (configMap.size !== 0) {
-    const v = configMap.get(key);
-    if (Array.isArray(v)) return v.join(String.fromCharCode(10));
-    return v;
-  }
-  return "";
-}
+  /** @type {Map&lt;string, any>} */
+  const configMap = new Map();
 
-/**
- * Load JSON configuration into configMap.
- * @param {string} url
- * @returns {Promise&lt;void>}
- */
-async function loadConfig(url) {
-  try {
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`HTTP error ${res.status}`);
-    const parsed = await res.json();
-    for (const k in parsed) configMap.set(k, parsed[k]);
-  } catch (e) {
-    console.error("loadConfig failed:", e &amp;&amp; e.message);
-    throw e;
-  }
-}
-
-/**
- * Show an error message in the response container or alert as fallback.
- * @param {string} msg
- */
-function showError(msg) {
-  const rc = document.getElementById("responseContainer");
-  if (rc) {
-    rc.textContent = msg;
-    rc.classList.add("error");
-    rc.setAttribute("role", "alert");
-    try { rc.focus(); } catch (e) { /* focus failed */ }
-  } else {
-    // eslint-disable-next-line no-undef
-    alert(msg);
-  }
-}
-
-/**
- * Remove model returned ```html fences.
- * @param {string} content
- * @returns {string}
- */
-function removeHtmlFences(content) {
-  const fence = "```html" + String.fromCharCode(10);
-  if (typeof content === "string" &amp;&amp; content.startsWith(fence) &amp;&amp; content.endsWith("```")) {
-    return content.slice(fence.length, -3);
-  }
-  return content;
-}
-
-/**
- * Minimal HTML sanitizer. Replace with DOMPurify in production.
- * @param {string} html
- * @returns {string}
- */
-function sanitizeHtml(html) {
-  return String(html || "")
-    .replace(/&lt;script[\s\S]*?>[\s\S]*?&lt;\/script>/gi, "")
-    .replace(/\son\w+=(["'])([\s\S]*?)\1/gi, "")
-    .replace(/javascript:/gi, "");
-}
-
-/**
- * Cap chat history length in DOM.
- * @param {number} [max=HISTORY_CAP]
- */
-function capHistory(max = HISTORY_CAP) {
-  const h = document.getElementById("chatHistory");
-  if (!h) return;
-  while (h.children.length > max) h.removeChild(h.firstChild);
-}
-
-/**
- * Append a message bubble to chat history.
- * @param {string} text
- * @param {'user'|'ai'} sender
- * @returns {HTMLElement|null}
- */
-function appendMessage(text, sender) {
-  const h = document.getElementById("chatHistory");
-  if (!h) return null;
-  const el = document.createElement("div");
-  el.classList.add("message", `${sender}-message`);
-  el.dataset.sender = sender;
-  el.textContent = text;
-  h.appendChild(el);
-  capHistory();
-  h.scrollTop = h.scrollHeight;
-  return el;
-}
-
-/**
- * Extract the most likely textual content from a provider result.
- * @param {any} res
- * @returns {string}
- */
-function extractModelText(res) {
-  if (typeof res === "string") return res;
-  if (res &amp;&amp; typeof res.text === "string") return res.text;
-  if (res &amp;&amp; res.functionCall) {
-    const args = res.functionCall.args || {};
-    if (typeof args === "string") return args;
-    if (args &amp;&amp; typeof args.htmlContent === "string") return args.htmlContent;
-    if (args &amp;&amp; typeof args.text === "string") return args.text;
-    try { return JSON.stringify(res.functionCall); } catch (e) { /* stringify failed */ return String(res.functionCall); }
-  }
-  return "";
-}
-
-/* ============================
-   setMetaData
-   ============================ */
-
-/**
- * Update UI metadata fields (sentiment, urgency, intention).
- * @param {string} sentiment
- * @param {string} urgency
- * @param {string} intention
- */
-function setMetaDataLocal(sentiment, urgency, intention) {
-  log(`Email Metadata - Sentiment: ${sentiment}, Urgency: ${urgency}, Intention: ${intention}`);
-  const urgencyIndicator = document.getElementById("urgencyIndicator");
-  const sentimentEl = document.getElementById("sentiment");
-  const urgencyEl = document.getElementById("urgency");
-  const intentionEl = document.getElementById("intention");
-  if (sentimentEl) sentimentEl.textContent = sentiment ?? "—";
-  if (urgencyEl) urgencyEl.textContent = urgency ?? "—";
-  if (intentionEl) intentionEl.textContent = intention ?? "—";
-  if (urgencyIndicator) {
-    urgencyIndicator.classList.remove("urgency-high", "urgency-medium", "urgency-low", "unknown");
-    const p = String(urgency || "").trim().toLowerCase();
-    if (p.includes("high")) urgencyIndicator.classList.add("urgency-high");
-    else if (p.includes("medium")) urgencyIndicator.classList.add("urgency-medium");
-    else if (p.includes("low")) urgencyIndicator.classList.add("urgency-low");
-    else urgencyIndicator.classList.add("unknown");
-  }
-}
-if (typeof window !== "undefined") window.setMetaData = setMetaDataLocal;
-
-/* ============================
-   Theme helper
-   ============================ */
-
-/**
- * Apply Office theme variables to :root.
- * @param {Object} theme
- */
-function applyOfficeThemeVars(theme) {
-  if (!theme) return;
-  const FALLBACKS = { bg: "#ffffff", surface: "#fbfcfd", text: "#111827", border: "#e6e9ee", muted: "#6b7280" };
-  function readCssVar(name) {
-    try { if (typeof window !== "undefined" &amp;&amp; window.getComputedStyle) { const comp = window.getComputedStyle(document.documentElement); const val = comp.getPropertyValue(name); if (val) return val.trim(); } } catch (e) { /* ignore read error */ }
-    try { const inline = document.documentElement.style.getPropertyValue(name); if (inline) return inline.trim(); } catch (e) { /* ignore read error */ }
-    const key = name.replace(/^--/, "");
-    return FALLBACKS[key] || "";
-  }
-  const bg = readCssVar("--bg") || FALLBACKS.bg;
-  const txt = readCssVar("--text") || FALLBACKS.text;
-  const bodyBg = theme.bodyBackgroundColor &amp;&amp; String(theme.bodyBackgroundColor).trim() ? theme.bodyBackgroundColor : bg;
-  const bodyFg = theme.bodyForegroundColor &amp;&amp; String(theme.bodyForegroundColor).trim() ? theme.bodyForegroundColor : txt;
-  try {
-    document.documentElement.style.setProperty("--bg", bodyBg);
-    document.documentElement.style.setProperty("--surface", bodyBg);
-    document.documentElement.style.setProperty("--text", bodyFg);
-    if (theme.bodyBorderColor) document.documentElement.style.setProperty("--border", theme.bodyBorderColor);
-    if (theme.bodySubtleColor) document.documentElement.style.setProperty("--muted", theme.bodySubtleColor);
-  } catch (e) { console.warn("applyOfficeThemeVars failed", e); }
-}
-
-/* ============================
-   Compose backup and setter
-   ============================ */
-
-/**
- * Save a backup of the current compose HTML body.
- * @returns {Promise&lt;void>}
- */
-composeBackupStore.saveBackup = async function() {
-  try {
-    const item = Office?.context?.mailbox?.item;
-    if (!item || typeof item.body?.getAsync !== "function") return;
-    const html = await new Promise((resolve) => {
-      item.body.getAsync(Office.CoercionType.Html, (res) => {
-        if (res.status === Office.AsyncResultStatus.Succeeded) resolve(res.value || "");
-        else resolve("");
-      });
-    });
-    this.lastBackup = html;
-    log("Saved compose backup.");
-  } catch (e) { console.warn("saveBackup failed", e); }
-};
-
-/**
- * Restore the last saved compose backup.
- * @returns {Promise&lt;boolean>}
- */
-composeBackupStore.restoreBackup = async function() {
-  if (!this.lastBackup) return false;
-  try {
-    await applyComposeHtml(this.lastBackup, { createBackup: false });
-    this.lastBackup = null;
-    return true;
-  } catch (e) { console.warn("restoreBackup failed", e); return false; }
-};
-
-/**
- * Apply HTML into the current compose using setAsync; throws if unavailable.
- * @param {string} htmlContent
- * @param {{createBackup:boolean}} [options]
- * @returns {Promise&lt;void>}
- */
-async function applyComposeHtml(htmlContent, options = { createBackup: true }) {
-  const html = sanitizeHtml(String(htmlContent || "&lt;p>&lt;/p>"));
-  if (options.createBackup) await composeBackupStore.saveBackup();
-  const item = Office?.context?.mailbox?.item;
-  if (item &amp;&amp; typeof item.body?.setAsync === "function") {
-    await new Promise((resolve, reject) => {
-      item.body.setAsync(html, { coercionType: Office.CoercionType.Html }, (r) => {
-        if (r.status === Office.AsyncResultStatus.Succeeded) resolve(true);
-        else reject(r.error);
-      });
-    });
-    log("applyComposeHtml: setAsync applied.");
-    return;
-  }
-  throw new Error("setAsync not available");
-}
-
-/**
- * Read the current compose HTML if present; otherwise return empty string.
- * @returns {Promise&lt;string>}
- */
-async function getCurrentComposeHtml() {
-  try {
-    const item = Office?.context?.mailbox?.item;
-    if (!item || typeof item.body?.getAsync !== "function") return "";
-    return await new Promise((resolve) => {
-      item.body.getAsync(Office.CoercionType.Html, (res) => {
-        if (res.status === Office.AsyncResultStatus.Succeeded) resolve(res.value || "");
-        else resolve("");
-      });
-    });
-  } catch (e) {
-    log("getCurrentComposeHtml failed: " + (e &amp;&amp; e.message));
-    return "";
-  }
-}
-
-/* ============================
-   Fetch helpers
-   ============================ */
-
-/**
- * Fetch with AbortController timeout.
- * @param {string} url
- * @param {RequestInit} [opts]
- * @param {number} [timeoutMs]
- * @returns {Promise&lt;Response>}
- */
-async function fetchWithTimeout(url, opts = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
-  const AC = typeof window !== "undefined" &amp;&amp; window.AbortController ? new window.AbortController() : null;
-  if (AC) opts.signal = AC.signal;
-  const timerId = typeof window !== "undefined" &amp;&amp; window.setTimeout ? window.setTimeout(() => AC &amp;&amp; AC.abort(), timeoutMs) : null;
-  try {
-    const res = await fetch(url, opts);
-    if (typeof window !== "undefined" &amp;&amp; window.clearTimeout &amp;&amp; timerId) window.clearTimeout(timerId);
-    return res;
-  } catch (e) {
-    if (typeof window !== "undefined" &amp;&amp; window.clearTimeout &amp;&amp; timerId) window.clearTimeout(timerId);
-    throw e;
-  }
-}
-
-/**
- * Whether an HTTP status should be retried.
- * @param {number} status
- * @returns {boolean}
- */
-function isRetriableStatus(status) {
-  return status === 429 || (status >= 500 &amp;&amp; status &lt; 600);
-}
-
-/* ============================
-   Robust JSON-in-text + tool_code extraction
-   ============================ */
-
-/**
- * Try to parse JSON embedded in text (fenced or raw) and handle wrapped tool_code/print(...) cases.
- * Returns parsed object or null.
- * @param {string} text
- * @returns {any|null}
- */
-function tryParseJsonFromText(text) {
-  if (!text || typeof text !== "string") return null;
-
-  // Helper to normalize parsed objects into expected shape
-  function normalizeParsed(parsed) {
-    if (!parsed || typeof parsed !== "object") return parsed;
-    const args = parsed.args || parsed.arguments || parsed.params || {};
-    const html =
-      args.htmlContent ||
-      args.html ||
-      args.html_content ||
-      args.newHtmlContent ||
-      args.new_html_content ||
-      args.html_body ||
-      args.body ||
-      parsed.htmlContent ||
-      parsed.html ||
-      parsed.body;
-    if (html) {
-      return { function: parsed.function || parsed.functionName || parsed.name || "setDraftBody", args: { htmlContent: html }, explanation: parsed.explanation || parsed.note || "" };
-    }
-    if (parsed.function &amp;&amp; parsed.args) return parsed;
-    return parsed;
-  }
-
-  // 1) Direct JSON that includes a tool_code wrapper
-  try {
-    const t = text.trim();
-    if (t.startsWith("{") &amp;&amp; t.includes('"tool_code"')) {
-      const parsed = JSON.parse(t);
-      if (parsed &amp;&amp; typeof parsed.tool_code === "string") {
-        const extracted = extractHtmlFromToolCode(parsed.tool_code);
-        if (extracted) return { function: "setDraftBody", args: { htmlContent: extracted }, explanation: parsed.explanation || parsed.note || "" };
-      }
-      const norm = normalizeParsed(parsed);
-      if (norm) return norm;
-    }
-  } catch (e) {
-    /* continue to looser parsing */
-  }
-
-  // 2) Remove fenced blocks if present
-  let s = text.trim();
-  if (s.startsWith("```") &amp;&amp; s.includes("```")) {
-    s = s.replace(/^```[\s\S]*?\n/, "").replace(/\n?```$/, "").trim();
-  }
-
-  // 3) Try to extract a JSON object substring and normalize common arg names
-  const firstBrace = s.indexOf("{");
-  const lastBrace = s.lastIndexOf("}");
-  if (firstBrace !== -1 &amp;&amp; lastBrace !== -1 &amp;&amp; lastBrace > firstBrace) {
-    const candidate = s.slice(firstBrace, lastBrace + 1);
-    try {
-      const parsed = JSON.parse(candidate);
-      if (parsed) {
-        if (parsed.tool_code &amp;&amp; typeof parsed.tool_code === "string") {
-          const extracted = extractHtmlFromToolCode(parsed.tool_code);
-          if (extracted) return { function: "setDraftBody", args: { htmlContent: extracted }, explanation: parsed.explanation || parsed.note || "" };
-        }
-        const norm = normalizeParsed(parsed);
-        if (norm) return norm;
-        return parsed;
-      }
-    } catch (e) {
-      // not valid JSON substring
-    }
-  }
-
-  // 4) Look for single-line JSON after ```json fences
-  const jsonBlockMatch = text.match(/```json\s*([\s\S]*?)\s*```/i);
-  if (jsonBlockMatch &amp;&amp; jsonBlockMatch[1]) {
-    try {
-      const parsed = JSON.parse(jsonBlockMatch[1].trim());
-      const norm = normalizeParsed(parsed);
-      if (norm) return norm;
-      return parsed;
-    } catch (e) { /* ignore parse error */ }
-  }
-
-  // 5) Try to extract HTML or payloads from wrapper forms (print/setDraftBody patterns)
-  const extractedFromWrapper = extractHtmlFromToolCode(s);
-  if (extractedFromWrapper) return { function: "setDraftBody", args: { htmlContent: extractedFromWrapper } };
-
-  // 6) Heuristic: if text contains obvious HTML, return as htmlContent
-  const htmlStart = s.indexOf("&lt;");
-  if (htmlStart !== -1) {
-    const htmlCandidate = s.slice(htmlStart);
-    const endIdx = htmlCandidate.lastIndexOf(">");
-    const snippet = endIdx > 0 ? htmlCandidate.slice(0, endIdx + 1) : htmlCandidate;
-    return { function: "setDraftBody", args: { htmlContent: snippet } };
-  }
-
-  return null;
-}
-
-/**
- * Extract HTML from wrappers like:
- * - print(setDraftBody(r'''...'''))
- * - print(setDraftBody(r"""..."""))
- * - print(setDraftBody(newHtmlContent='...'))
- * - print(setDraftBody(html_content="..."))
- * - print(setDraftBody(body='...')) / setDraftBody("...") / setDraftBody('...')
- * Returns inner HTML or null.
- * @param {string} wrapper
- * @returns {string|null}
- */
-function extractHtmlFromToolCode(wrapper) {
-  if (!wrapper || typeof wrapper !== "string") return null;
-  const w = wrapper.replace(/\r/g, "").trim();
-
-  // 1) r'''...''' and r"""..."""
-  let m = w.match(/setDraftBody\s*\(\s*r'''([\s\S]*?)'''/i);
-  if (m &amp;&amp; m[1]) return m[1];
-
-  m = w.match(/setDraftBody\s*\(\s*r"""([\s\S]*?)"""/i);
-  if (m &amp;&amp; m[1]) return m[1];
-
-  // 2) newHtmlContent='...' or newHtmlContent="..."
-  m = w.match(/setDraftBody\s*\(\s*newHtmlContent\s*=\s*'(.*?)'\s*\)/i);
-  if (m &amp;&amp; m[1]) return m[1];
-  m = w.match(/setDraftBody\s*\(\s*newHtmlContent\s*=\s*"(.*?)"\s*\)/i);
-  if (m &amp;&amp; m[1]) return m[1];
-
-  // 3) html_content='...' or html_content="..."
-  m = w.match(/setDraftBody\s*\(\s*html_content\s*=\s*'(.*?)'\s*\)/i);
-  if (m &amp;&amp; m[1]) return m[1];
-  m = w.match(/setDraftBody\s*\(\s*html_content\s*=\s*"(.*?)"\s*\)/i);
-  if (m &amp;&amp; m[1]) return m[1];
-
-  // 4) body='...' or body="..."
-  m = w.match(/setDraftBody\s*\(\s*body\s*=\s*'(.*?)'\s*\)/i);
-  if (m &amp;&amp; m[1]) return m[1];
-  m = w.match(/setDraftBody\s*\(\s*body\s*=\s*"(.*?)"\s*\)/i);
-  if (m &amp;&amp; m[1]) return m[1];
-
-  // 5) html_content= inside wrapper
-  m = w.match(/html_content\s*=\s*'(.*?)'/i);
-  if (m &amp;&amp; m[1]) return m[1];
-  m = w.match(/html_content\s*=\s*"(.*?)"/i);
-  if (m &amp;&amp; m[1]) return m[1];
-
-  // 6) setDraftBody("...") or setDraftBody('...')
-  m = w.match(/setDraftBody\s*\(\s*(?:["'`])([\s\S]*?)(?:["'`])\s*\)/i);
-  if (m &amp;&amp; m[1]) return m[1];
-
-  // 7) Any triple-quoted block anywhere
-  m = w.match(/'''([\s\S]*?)'''/);
-  if (m &amp;&amp; m[1]) return m[1];
-  m = w.match(/"""([\s\S]*?)"""/);
-  if (m &amp;&amp; m[1]) return m[1];
-
-  // 8) If wrapper contains a JSON-like tool_code string with embedded quoted HTML, try to find html inside quotes
-  m = w.match(/(['"])(&lt;[\s\S]*?>)\1/);
-  if (m &amp;&amp; m[2]) return m[2];
-
-  // 9) Fallback: find first "&lt;" and return until last ">"
-  const htmlStart = w.indexOf("&lt;");
-  if (htmlStart !== -1) {
-    const htmlCandidate = w.slice(htmlStart);
-    const endIdx = htmlCandidate.lastIndexOf(">");
-    if (endIdx > 0) return htmlCandidate.slice(0, endIdx + 1);
-    return htmlCandidate;
-  }
-
-  return null;
-}
-
-/* ============================
-   Normalize provider responses
-   ============================ */
-
-/**
- * Normalize provider response into {text?, functionCall?}.
- * Accepts candidate.content.parts, choice.message, groundingMetadata.searchEntryPoint.renderedContent.
- * @param {any} result
- * @returns {NormalizedResult|null}
- */
-function normalizeModelResult(result) {
-  const candidate = result?.candidates?.[0];
-  if (candidate) {
-    if (candidate.functionCall) {
-      let args = candidate.functionCall.arguments || candidate.functionCall.args || candidate.functionCall.argumentsJson;
-      if (typeof args === "string") {
-        try { args = JSON.parse(args); } catch (e) { log("normalizeModelResult: parse failed"); }
-      }
-      return { functionCall: { name: candidate.functionCall.name, args } };
-    }
-
-    let partText = candidate.content?.parts?.[0]?.text || candidate.content?.parts?.[0]?.content;
-    if (!partText) {
-      partText = candidate.groundingMetadata?.searchEntryPoint?.renderedContent;
-    }
-    if (typeof partText === "string") {
-      const parsed = tryParseJsonFromText(partText);
-      if (parsed &amp;&amp; parsed.function) return { functionCall: { name: parsed.function, args: parsed.args || {} } };
-      return { text: partText };
-    }
-  }
-
-  const choice = result?.choices?.[0];
-  if (choice) {
-    const func = choice.message?.function_call || choice.function_call;
-    if (func) {
-      let args = func.arguments || func.argumentsJson || func.args;
-      if (typeof args === "string") {
-        try { args = JSON.parse(args); } catch (e) { log("normalizeModelResult: parse failed"); }
-      }
-      return { functionCall: { name: func.name, args } };
-    }
-    const text = choice.message?.content?.text || choice.text;
-    if (typeof text === "string") {
-      const parsed = tryParseJsonFromText(text);
-      if (parsed &amp;&amp; parsed.function) return { functionCall: { name: parsed.function, args: parsed.args || {} } };
-      return { text };
-    }
-  }
-
-  if (typeof result?.text === "string") {
-    const parsed = tryParseJsonFromText(result.text);
-    if (parsed &amp;&amp; parsed.function) return { functionCall: { name: parsed.function, args: parsed.args || {} } };
-    return { text: result.text };
-  }
-
-  return null;
-}
-
-/* ============================
-   Call Gemini / Generative API
-   ============================ */
-
-/**
- * Call the provider (Google Generative API or proxy).
- * @returns {Promise&lt;NormalizedResult>}
- */
-async function callGeminiAPI(userQuery, system_instruction, opts = {}) {
-  const apiKey = getVar("google_api_key");
-  const endpointUrl = getVar("endpoint_url") || "";
-  const proxyUrl = getVar("proxy_gen_endpoint") || DEFAULT_PROXY_ENDPOINT;
-  const apiUrl = endpointUrl &amp;&amp; apiKey ? `${endpointUrl}${apiKey}` : proxyUrl;
-
-  const payload = {
-    contents: [{ parts: [{ text: String(userQuery || "") }] }],
-    tools: [{ google_search: {} }],
-    systemInstruction: { parts: [{ text: String(system_instruction || "") }] },
-    ...(opts.apiParams || {})
+  /** @type {{ mode: 'none'|'unsupported'|'read'|'compose', draft: string, loadVersion: number, abortController: AbortController|null, conversation: Array&lt;{role: 'user'|'assistant', text: string}>, sending: boolean, uiWired: boolean }} */
+  const state = {
+    mode: "none",
+    draft: "",
+    loadVersion: 0,
+    abortController: null,
+    conversation: [],
+    sending: false,
+    uiWired: false,
   };
 
-  const maxAttempts = Number(opts.maxAttempts || DEFAULT_MAX_ATTEMPTS);
-  const baseDelay = Number(opts.baseDelayMs || 1000);
-  const timeoutMs = Number(opts.timeoutMs || REQUEST_TIMEOUT_MS);
+  /** Backup store for in-place undo in Compose mode. */
+  const composeBackupStore = {
+    /** @type {{ bodyHtml: string, subject: string | null } | null} */
+    lastBackup: null,
 
-  let attempt = 0;
-  while (attempt &lt; maxAttempts) {
-    attempt++;
-    const AC = typeof window !== "undefined" &amp;&amp; window.AbortController ? new window.AbortController() : null;
-    const signal = AC ? AC.signal : undefined;
-    const timerId = AC &amp;&amp; typeof window !== "undefined" &amp;&amp; window.setTimeout ? window.setTimeout(() => AC.abort(), timeoutMs) : null;
+    clear() {
+      this.lastBackup = null;
+      updateUndoBarVisibility();
+    },
 
+    /**
+     * Save the current compose body HTML and subject for undo.
+     * @returns {Promise&lt;void>}
+     */
+    async saveBackup() {
+      const item = getMailboxItem();
+      if (getItemMode(item) !== "compose") return;
+      try {
+        const [bodyHtml, subject] = await Promise.all([
+          getItemBodyHtml(item),
+          getItemSubject(item),
+        ]);
+        this.lastBackup = { bodyHtml, subject };
+        updateUndoBarVisibility();
+      } catch (err) {
+        log(`saveBackup failed: ${err?.message || err}`);
+      }
+    },
+
+    /**
+     * Restore the previously saved compose body HTML and subject in place.
+     * @returns {Promise&lt;boolean>}
+     */
+    async restoreBackup() {
+      if (!this.lastBackup) return false;
+      const item = getMailboxItem();
+      if (getItemMode(item) !== "compose") return false;
+      const snapshot = this.lastBackup;
+      try {
+        await setItemBodyHtmlRaw(item, snapshot.bodyHtml);
+        if (typeof snapshot.subject === "string" &amp;&amp; typeof item.subject?.setAsync === "function") {
+          await setItemSubject(item, snapshot.subject);
+        }
+        state.draft = splitComposeBody(snapshot.bodyHtml).draftHtml;
+        this.lastBackup = null;
+        updateUndoBarVisibility();
+        return true;
+      } catch (err) {
+        log(`restoreBackup failed: ${err?.message || err}`);
+        return false;
+      }
+    },
+  };
+
+  /* ============================
+     Utilities &amp; Config
+     ============================ */
+
+  /**
+   * Small debug logger that swallows errors if console is unavailable.
+   * @param {string} msg
+   */
+  function log(msg) {
     try {
-      const res = await fetch(apiUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        signal
+      console.log(`[CommsAssist] ${msg}`);
+    } catch (_err) {
+      /* ignore console errors */
+    }
+  }
+
+  /**
+   * Check whether a configuration value is actually configured (not empty or a &lt;PLACEHOLDER>).
+   * @param {any} value
+   * @returns {boolean}
+   */
+  function isConfiguredValue(value) {
+    if (typeof value !== "string") return false;
+    const trimmed = value.trim();
+    if (!trimmed) return false;
+    if (/^&lt;[A-Z0-9_\-\s]+>$/.test(trimmed)) return false;
+    return true;
+  }
+
+  /**
+   * Read a config value from local overrides or loaded config.json.
+   * @param {string} key
+   * @returns {any}
+   */
+  function getVar(key) {
+    const overrides = loadLocalSettings();
+    if (Object.prototype.hasOwnProperty.call(overrides, key) &amp;&amp; overrides[key] !== undefined &amp;&amp; overrides[key] !== "") {
+      return overrides[key];
+    }
+    if (configMap.has(key)) {
+      const value = configMap.get(key);
+      if (Array.isArray(value)) return value.join("\n");
+      return value;
+    }
+    return "";
+  }
+
+  /**
+   * Load local user settings stored in localStorage (if available).
+   * @returns {Object&lt;string, any>}
+   */
+  function loadLocalSettings() {
+    try {
+      if (typeof root.localStorage === "undefined") return {};
+      const raw = root.localStorage.getItem(SETTINGS_STORAGE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed &amp;&amp; typeof parsed === "object" ? parsed : {};
+    } catch (_err) {
+      return {};
+    }
+  }
+
+  /**
+   * Persist local user settings overrides to localStorage.
+   * @param {Object&lt;string, any>} settings
+   */
+  function saveLocalSettings(settings) {
+    try {
+      if (typeof root.localStorage === "undefined") return;
+      const cleaned = {};
+      for (const [k, v] of Object.entries(settings)) {
+        if (typeof v === "string" &amp;&amp; v.trim() !== "") {
+          cleaned[k] = v.trim();
+        }
+      }
+      if (Object.keys(cleaned).length === 0) {
+        root.localStorage.removeItem(SETTINGS_STORAGE_KEY);
+      } else {
+        root.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(cleaned));
+      }
+    } catch (err) {
+      log(`Failed to save local settings: ${err?.message || err}`);
+    }
+  }
+
+  /**
+   * Load JSON configuration into configMap.
+   * @param {string} url
+   * @returns {Promise&lt;void>}
+   */
+  async function loadConfig(url) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP error ${res.status} loading config`);
+    const parsed = await res.json();
+    configMap.clear();
+    for (const [k, v] of Object.entries(parsed)) {
+      configMap.set(k, v);
+    }
+  }
+
+  /**
+   * Check whether any AI backend (custom endpoint, proxy, or Gemini API key) is configured.
+   * @returns {boolean}
+   */
+  function hasConfiguredBackend() {
+    return (
+      isConfiguredValue(getVar("customendpoint_url")) ||
+      isConfiguredValue(getVar("proxy_gen_endpoint")) ||
+      isConfiguredValue(getVar("google_api_key"))
+    );
+  }
+
+  /* ============================
+     HTML Sanitization &amp; Thread Splitting
+     ============================ */
+
+  /**
+   * Strip markdown code fences (```html ... ```) if present.
+   * @param {string} content
+   * @returns {string}
+   */
+  function removeHtmlFences(content) {
+    if (typeof content !== "string") return "";
+    const trimmed = content.trim();
+    const match = trimmed.match(/^```(?:html)?\s*\n?([\s\S]*?)\n?```$/i);
+    return match ? match[1].trim() : trimmed;
+  }
+
+  /**
+   * Extract inner body content if the model wrapped HTML in &lt;html>&lt;body>...&lt;/body>&lt;/html>.
+   * @param {string} html
+   * @returns {string}
+   */
+  function extractBodyFragment(html) {
+    if (typeof html !== "string") return "";
+    const cleaned = removeHtmlFences(html);
+    const bodyMatch = cleaned.match(/&lt;body[^>]*>([\s\S]*?)&lt;\/body>/i);
+    if (bodyMatch) return bodyMatch[1].trim();
+    return cleaned
+      .replace(/&lt;!doctype[^>]*>/gi, "")
+      .replace(/&lt;\/?html[^>]*>/gi, "")
+      .replace(/&lt;head[\s\S]*?&lt;\/head>/gi, "")
+      .trim();
+  }
+
+  /**
+   * Check whether a URL is safe for href attributes in email HTML.
+   * @param {string} url
+   * @returns {boolean}
+   */
+  function isSafeHref(url) {
+    if (typeof url !== "string") return false;
+    const trimmed = url.trim();
+    if (!trimmed) return false;
+    if (trimmed.startsWith("#")) return true;
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === "https:" || parsed.protocol === "http:" || parsed.protocol === "mailto:";
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  /**
+   * Walk a parsed DOM container and keep only allowlisted email HTML elements and safe attributes.
+   * @param {Node} sourceParent
+   * @param {Document} targetDoc
+   * @returns {DocumentFragment}
+   */
+  function sanitizeDomTree(sourceParent, targetDoc) {
+    const fragment = targetDoc.createDocumentFragment();
+    for (const node of Array.from(sourceParent.childNodes)) {
+      if (node.nodeType === 3) {
+        fragment.appendChild(targetDoc.createTextNode(node.nodeValue || ""));
+        continue;
+      }
+      if (node.nodeType !== 1) continue;
+
+      const tag = node.tagName.toLowerCase();
+      // Drop dangerous elements together with their contents
+      if (
+        tag === "script" ||
+        tag === "style" ||
+        tag === "iframe" ||
+        tag === "object" ||
+        tag === "embed" ||
+        tag === "svg" ||
+        tag === "math" ||
+        tag === "form" ||
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        tag === "button" ||
+        tag === "link" ||
+        tag === "meta" ||
+        tag === "base" ||
+        tag === "template"
+      ) {
+        continue;
+      }
+
+      if (!SAFE_EMAIL_TAGS.has(tag)) {
+        // Keep sanitized text/children of harmless unknown wrapper tags
+        fragment.appendChild(sanitizeDomTree(node, targetDoc));
+        continue;
+      }
+
+      const cleanEl = targetDoc.createElement(tag);
+      for (const attr of Array.from(node.attributes)) {
+        const attrName = attr.name.toLowerCase();
+        if (!SAFE_EMAIL_ATTRS.has(attrName)) continue;
+        if (attrName === "href") {
+          if (tag === "a" &amp;&amp; isSafeHref(attr.value)) {
+            cleanEl.setAttribute("href", attr.value.trim());
+          }
+          continue;
+        }
+        cleanEl.setAttribute(attrName, attr.value);
+      }
+      cleanEl.appendChild(sanitizeDomTree(node, targetDoc));
+      fragment.appendChild(cleanEl);
+    }
+    return fragment;
+  }
+
+  /**
+   * Sanitize untrusted HTML into a safe email HTML fragment.
+   * Uses the native Sanitizer API (Document.parseHTML) when supported, with a strict
+   * DOMParser allowlist walker fallback (and regex fallback in non-DOM test runtimes).
+   * @param {string} html
+   * @returns {string}
+   */
+  function sanitizeHtml(html) {
+    const fragmentSource = extractBodyFragment(String(html || ""));
+    if (!fragmentSource) return "";
+
+    // 1. Native Sanitizer API (Chrome/Edge 146+, Firefox 148+)
+    if (typeof Document !== "undefined" &amp;&amp; typeof Document.parseHTML === "function") {
+      try {
+        // Include 'html' and 'body' in custom Document.parseHTML allowlists so doc.body is preserved
+        const parsedDoc = Document.parseHTML(fragmentSource, {
+          sanitizer: {
+            elements: ["html", "body", ...SAFE_EMAIL_TAGS],
+            attributes: [...SAFE_EMAIL_ATTRS],
+          },
+        });
+        if (parsedDoc?.body) {
+          // Enforce safe href protocols as defense in depth
+          for (const anchor of parsedDoc.body.querySelectorAll("a[href]")) {
+            if (!isSafeHref(anchor.getAttribute("href") || "")) {
+              anchor.removeAttribute("href");
+            }
+          }
+          return parsedDoc.body.innerHTML.trim();
+        }
+      } catch (err) {
+        log(`Document.parseHTML fallback: ${err?.message || err}`);
+      }
+    }
+
+    // 2. Strict DOMParser allowlist walker (Safari / WKWebView / older Edge WebView2)
+    if (typeof DOMParser !== "undefined" &amp;&amp; typeof document !== "undefined") {
+      try {
+        const parser = new DOMParser();
+        const inertDoc = parser.parseFromString(fragmentSource, "text/html");
+        const container = document.createElement("div");
+        container.appendChild(sanitizeDomTree(inertDoc.body, document));
+        return container.innerHTML.trim();
+      } catch (err) {
+        log(`DOMParser sanitize fallback: ${err?.message || err}`);
+      }
+    }
+
+    // 3. Minimal fallback for non-DOM environments (e.g. Node unit tests without DOMParser)
+    return fragmentSource
+      .replace(/&lt;(script|style|iframe|object|embed|svg|math|form|link|meta|base)[\s\S]*?(?:&lt;\/\1>|\/?>)/gi, "")
+      .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+      .replace(/(href\s*=\s*["']?\s*)(?:javascript|vbscript|data):/gi, "$1#")
+      .trim();
+  }
+
+  /**
+   * Convert plain text to simple HTML paragraphs when the model returns plain text for a draft.
+   * @param {string} text
+   * @returns {string}
+   */
+  function plainTextToHtml(text) {
+    const trimmed = String(text || "").trim();
+    if (!trimmed) return "&lt;p>&lt;/p>";
+    if (/&lt;(p|div|br|ul|ol|li|h[1-4]|table|blockquote)\b/i.test(trimmed)) {
+      return sanitizeHtml(trimmed);
+    }
+    const escaped = trimmed
+      .replace(/&amp;/g, "&amp;amp;")
+      .replace(/&lt;/g, "&amp;lt;")
+      .replace(/>/g, "&amp;gt;");
+    return escaped
+      .split(/\n{2,}/)
+      .map((para) => `&lt;p>${para.replace(/\n/g, "&lt;br>")}&lt;/p>`)
+      .join("\n");
+  }
+
+  /**
+   * Convert an HTML string to readable plain text for prompt context.
+   * @param {string} html
+   * @returns {string}
+   */
+  function htmlToPlainText(html) {
+    if (!html) return "";
+    if (typeof DOMParser !== "undefined") {
+      try {
+        const doc = new DOMParser().parseFromString(String(html), "text/html");
+        return (doc.body?.textContent || "").replace(/\s+\n/g, "\n").trim();
+      } catch (_err) {
+        /* fall through */
+      }
+    }
+    return String(html)
+      .replace(/&lt;style[\s\S]*?&lt;\/style>/gi, "")
+      .replace(/&lt;script[\s\S]*?&lt;\/script>/gi, "")
+      .replace(/&lt;br\s*\/?>/gi, "\n")
+      .replace(/&lt;\/(p|div|li|tr|h[1-6])>/gi, "\n")
+      .replace(/&lt;[^>]+>/g, "")
+      .replace(/&amp;nbsp;/gi, " ")
+      .replace(/&amp;amp;/gi, "&amp;")
+      .replace(/&amp;lt;/gi, "&lt;")
+      .replace(/&amp;gt;/gi, ">")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+
+  /**
+   * Split an Outlook compose HTML body into the user's editable draft portion and
+   * the preserved quoted reply/forward thread below Outlook's standard dividers.
+   * @param {string} fullHtml
+   * @returns {{ draftHtml: string, quotedThreadHtml: string }}
+   */
+  function splitComposeBody(fullHtml) {
+    const raw = String(fullHtml || "");
+    if (!raw.trim()) return { draftHtml: "", quotedThreadHtml: "" };
+
+    // Extract inner body if full HTML document is returned by Outlook
+    const bodyMatch = raw.match(/&lt;body[^>]*>([\s\S]*?)&lt;\/body>/i);
+    const inner = bodyMatch ? bodyMatch[1] : raw;
+
+    // Common Outlook Web / Desktop / New Outlook reply &amp; forward thread markers
+    const markers = [
+      /&lt;div[^>]*\bid=["']appendonsend["'][^>]*>/i,
+      /&lt;div[^>]*\bid=["']divRplyFwdMsg["'][^>]*>/i,
+      /&lt;div[^>]*\bid=["']mail-editor-reference-message-container["'][^>]*>/i,
+      /&lt;hr[^>]*\bstyle=["'][^"']*border-top[^"']*["'][^>]*>/i,
+      /&lt;div[^>]*\bclass=["'][^"']*gmail_quote[^"']*["'][^>]*>/i,
+    ];
+
+    let earliestIdx = -1;
+    for (const pattern of markers) {
+      const match = pattern.exec(inner);
+      if (match &amp;&amp; (earliestIdx === -1 || match.index &lt; earliestIdx)) {
+        earliestIdx = match.index;
+      }
+    }
+
+    if (earliestIdx === -1) {
+      return { draftHtml: inner.trim(), quotedThreadHtml: "" };
+    }
+
+    return {
+      draftHtml: inner.slice(0, earliestIdx).trim(),
+      quotedThreadHtml: inner.slice(earliestIdx),
+    };
+  }
+
+  /* ============================
+     Office.js Mailbox Helpers
+     ============================ */
+
+  /**
+   * Safely return the current Outlook mailbox item, if any.
+   * @returns {any|null}
+   */
+  function getMailboxItem() {
+    try {
+      return root.Office?.context?.mailbox?.item || null;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  /**
+   * Accurately detect the current Outlook item mode.
+   * Note: Office.MailboxEnums.ItemType only has Message and Appointment (there is NO MessageCompose).
+   * Compose mode is reliably detected by checking for write APIs such as item.body.setAsync.
+   * @param {any} item
+   * @returns {'none'|'unsupported'|'read'|'compose'}
+   */
+  function getItemMode(item) {
+    if (!item) return "none";
+    const messageType = root.Office?.MailboxEnums?.ItemType?.Message || "message";
+    if (item.itemType !== messageType) return "unsupported";
+    if (typeof item.body?.setAsync === "function") return "compose";
+    return "read";
+  }
+
+  /**
+   * Read the item body as plain text.
+   * @param {any} item
+   * @returns {Promise&lt;string>}
+   */
+  function getItemBodyText(item) {
+    return new Promise((resolve, reject) => {
+      if (!item || typeof item.body?.getAsync !== "function") {
+        resolve("");
+        return;
+      }
+      item.body.getAsync(Office.CoercionType.Text, (result) => {
+        if (result.status === Office.AsyncResultStatus.Succeeded) {
+          resolve(result.value || "");
+        } else {
+          reject(result.error || new Error("Failed to read email text body."));
+        }
       });
+    });
+  }
 
-      if (typeof window !== "undefined" &amp;&amp; window.clearTimeout &amp;&amp; timerId) window.clearTimeout(timerId);
-      log(`Attempt ${attempt}: API status ${res.status}`);
+  /**
+   * Read the item body as HTML.
+   * @param {any} item
+   * @returns {Promise&lt;string>}
+   */
+  function getItemBodyHtml(item) {
+    return new Promise((resolve) => {
+      if (!item || typeof item.body?.getAsync !== "function") {
+        resolve("");
+        return;
+      }
+      item.body.getAsync(Office.CoercionType.Html, (result) => {
+        if (result.status === Office.AsyncResultStatus.Succeeded) {
+          resolve(result.value || "");
+        } else {
+          resolve("");
+        }
+      });
+    });
+  }
 
-      if (isRetriableStatus(res.status)) {
+  /**
+   * Read the item subject in either Read mode (string property) or Compose mode (async getAsync).
+   * @param {any} item
+   * @returns {Promise&lt;string>}
+   */
+  function getItemSubject(item) {
+    if (!item || !item.subject) return Promise.resolve("");
+    if (typeof item.subject === "string") return Promise.resolve(item.subject);
+    if (typeof item.subject.getAsync === "function") {
+      return new Promise((resolve) => {
+        item.subject.getAsync((result) => {
+          if (result.status === Office.AsyncResultStatus.Succeeded) {
+            resolve(result.value || "");
+          } else {
+            resolve("");
+          }
+        });
+      });
+    }
+    return Promise.resolve("");
+  }
+
+  /**
+   * Read the sender display name or email address in either Read or Compose mode.
+   * @param {any} item
+   * @returns {Promise&lt;string>}
+   */
+  function getItemSender(item) {
+    if (!item || !item.from) return Promise.resolve("");
+    if (typeof item.from.getAsync === "function") {
+      return new Promise((resolve) => {
+        item.from.getAsync((result) => {
+          if (result.status === Office.AsyncResultStatus.Succeeded &amp;&amp; result.value) {
+            resolve(result.value.displayName || result.value.emailAddress || "");
+          } else {
+            resolve("");
+          }
+        });
+      });
+    }
+    return Promise.resolve(item.from.displayName || item.from.emailAddress || "");
+  }
+
+  /**
+   * Set the full raw HTML body of a compose item in place.
+   * @param {any} item
+   * @param {string} html
+   * @returns {Promise&lt;void>}
+   */
+  function setItemBodyHtmlRaw(item, html) {
+    return new Promise((resolve, reject) => {
+      if (!item || typeof item.body?.setAsync !== "function") {
+        reject(new Error("In-place editing is only available in Compose mode."));
+        return;
+      }
+      item.body.setAsync(html, { coercionType: Office.CoercionType.Html }, (result) => {
+        if (result.status === Office.AsyncResultStatus.Succeeded) {
+          resolve();
+        } else {
+          reject(result.error || new Error("Failed to update compose body."));
+        }
+      });
+    });
+  }
+
+  /**
+   * Set the subject line of a compose item in place.
+   * @param {any} item
+   * @param {string} subject
+   * @returns {Promise&lt;void>}
+   */
+  function setItemSubject(item, subject) {
+    return new Promise((resolve, reject) => {
+      if (!item || typeof item.subject?.setAsync !== "function") {
+        reject(new Error("Subject editing is only available in Compose mode."));
+        return;
+      }
+      item.subject.setAsync(String(subject || "").trim(), (result) => {
+        if (result.status === Office.AsyncResultStatus.Succeeded) {
+          resolve();
+        } else {
+          reject(result.error || new Error("Failed to update email subject."));
+        }
+      });
+    });
+  }
+
+  /**
+   * Apply sanitized draft HTML directly in place in the current Compose window,
+   * preserving any quoted reply/forward thread below the divider.
+   * @param {string} newDraftHtml
+   * @param {Object} [options]
+   * @param {boolean} [options.createBackup=true]
+   * @param {boolean} [options.preserveQuotedThread=true]
+   * @returns {Promise&lt;void>}
+   */
+  async function applyComposeHtml(newDraftHtml, options = {}) {
+    const { createBackup = true, preserveQuotedThread = true } = options;
+    const item = getMailboxItem();
+    if (getItemMode(item) !== "compose") {
+      throw new Error("In-place editing is only available in Compose mode.");
+    }
+
+    const cleanDraft = sanitizeHtml(plainTextToHtml(newDraftHtml));
+    if (!cleanDraft) {
+      throw new Error("No valid HTML content to apply.");
+    }
+
+    if (createBackup) {
+      await composeBackupStore.saveBackup();
+    }
+
+    let finalHtml = cleanDraft;
+    if (preserveQuotedThread) {
+      const existingFullHtml = await getItemBodyHtml(item);
+      const { quotedThreadHtml } = splitComposeBody(existingFullHtml);
+      if (quotedThreadHtml) {
+        finalHtml = `${cleanDraft}\n&lt;br>\n${quotedThreadHtml}`;
+      }
+    }
+
+    await setItemBodyHtmlRaw(item, finalHtml);
+    state.draft = cleanDraft;
+    log("Applied draft HTML in place via item.body.setAsync.");
+  }
+
+  /**
+   * Open an Outlook reply or reply-all form from Read mode (read-only messages cannot be edited in place).
+   * @param {any} item
+   * @param {string} htmlBody
+   * @param {Object} [options]
+   * @param {boolean} [options.replyAll=false]
+   * @returns {Promise&lt;boolean>}
+   */
+  function openReplyFormFromReadMode(item, htmlBody, options = {}) {
+    const { replyAll = false } = options;
+    const safeHtml = sanitizeHtml(plainTextToHtml(htmlBody));
+
+    return new Promise((resolve, reject) => {
+      if (!item) {
+        resolve(false);
+        return;
+      }
+
+      const primaryMethod = replyAll ? "displayReplyAllForm" : "displayReplyForm";
+      const secondaryMethod = replyAll ? "displayReplyForm" : "displayReplyAllForm";
+
+      const tryMethod = (methodName, next) => {
+        if (typeof item[methodName] !== "function") {
+          next();
+          return;
+        }
+        try {
+          item[methodName]({ htmlBody: safeHtml }, (asyncResult) => {
+            if (!asyncResult || asyncResult.status === Office.AsyncResultStatus.Succeeded) {
+              log(`${methodName} succeeded.`);
+              resolve(true);
+            } else {
+              log(`${methodName} failed: ${asyncResult.error?.message || "unknown"}`);
+              next();
+            }
+          });
+        } catch (err) {
+          log(`${methodName} threw: ${err?.message || err}`);
+          next();
+        }
+      };
+
+      tryMethod(primaryMethod, () => {
+        tryMethod(secondaryMethod, () => {
+          reject(new Error("Outlook reply form API is not available for this message."));
+        });
+      });
+    });
+  }
+
+  /* ============================
+     Gemini Interactions API Client
+     ============================ */
+
+  /**
+   * Build the Gemini Interactions API JSON Schema tools for email editing.
+   * @param {Object} [options]
+   * @param {boolean} [options.allowSubject=false]
+   * @returns {Array&lt;Object>}
+   */
+  function buildEmailTools(options = {}) {
+    const tools = [
+      {
+        type: "function",
+        name: "setDraftBody",
+        description:
+          "Write or update the email draft body in place with complete, clean HTML fragment content " +
+          "(e.g. &lt;p>...&lt;/p>, &lt;ul>&lt;li>...&lt;/li>&lt;/ul>) without &lt;html> or &lt;body> wrapper tags and without repeating the quoted thread.",
+        parameters: {
+          type: "object",
+          properties: {
+            htmlContent: {
+              type: "string",
+              description: "Complete updated HTML body fragment for the email draft.",
+            },
+            summary: {
+              type: "string",
+              description: "Brief one-sentence summary of what was drafted or changed.",
+            },
+          },
+          required: ["htmlContent"],
+        },
+      },
+    ];
+
+    if (options.allowSubject) {
+      tools.push({
+        type: "function",
+        name: "setSubject",
+        description: "Update the email subject line in place.",
+        parameters: {
+          type: "object",
+          properties: {
+            subject: {
+              type: "string",
+              description: "The new email subject line.",
+            },
+          },
+          required: ["subject"],
+        },
+      });
+    }
+
+    return tools;
+  }
+
+  /**
+   * Parse a Gemini Interactions API response (steps schema) — with fallback support
+   * for legacy generateContent or custom proxy responses.
+   * @param {any} result
+   * @returns {{ text: string, functionCalls: Array&lt;Object> }}
+   */
+  function parseInteractionsResponse(result) {
+    /** @type {Array&lt;Object>} */
+    const functionCalls = [];
+    /** @type {Array&lt;string>} */
+    const textParts = [];
+
+    if (result &amp;&amp; Array.isArray(result.steps)) {
+      for (const step of result.steps) {
+        if (!step || typeof step !== "object") continue;
+        if (step.type === "function_call" &amp;&amp; step.name) {
+          let args = step.arguments || step.args || {};
+          if (typeof args === "string") {
+            try {
+              args = JSON.parse(args);
+            } catch (_err) {
+              args = { htmlContent: args };
+            }
+          }
+          functionCalls.push({ id: step.id, name: step.name, args });
+        } else if (step.type === "model_output" &amp;&amp; Array.isArray(step.content)) {
+          for (const item of step.content) {
+            if (item?.type === "text" &amp;&amp; typeof item.text === "string") {
+              textParts.push(item.text);
+            }
+          }
+        }
+      }
+      return { text: textParts.join("").trim(), functionCalls };
+    }
+
+    // Direct proxy shorthand: { text?, functionCall?, functionCalls? }
+    if (result &amp;&amp; (typeof result.text === "string" || result.functionCall || Array.isArray(result.functionCalls))) {
+      if (result.functionCall) {
+        functionCalls.push({
+          name: result.functionCall.name,
+          args: result.functionCall.args || result.functionCall.arguments || {},
+        });
+      }
+      if (Array.isArray(result.functionCalls)) {
+        for (const fc of result.functionCalls) {
+          if (fc?.name) {
+            functionCalls.push({ name: fc.name, args: fc.args || fc.arguments || {} });
+          }
+        }
+      }
+      return { text: typeof result.text === "string" ? result.text.trim() : "", functionCalls };
+    }
+
+    // Legacy generateContent compatibility fallback (if a proxy still forwards generateContent)
+    const candidate = result?.candidates?.[0];
+    if (candidate?.content?.parts &amp;&amp; Array.isArray(candidate.content.parts)) {
+      for (const part of candidate.content.parts) {
+        if (part?.functionCall?.name) {
+          functionCalls.push({
+            name: part.functionCall.name,
+            args: part.functionCall.args || {},
+          });
+        } else if (typeof part?.text === "string") {
+          textParts.push(part.text);
+        }
+      }
+      return { text: textParts.join("").trim(), functionCalls };
+    }
+
+    return { text: "", functionCalls };
+  }
+
+  /**
+   * Determine whether an HTTP status code is transient and safe to retry.
+   * @param {number} status
+   * @returns {boolean}
+   */
+  function isRetriableStatus(status) {
+    return status === 429 || (status >= 500 &amp;&amp; status &lt; 600);
+  }
+
+  /**
+   * Sleep for a given number of milliseconds, aborting early if signal fires.
+   * @param {number} ms
+   * @param {AbortSignal} [signal]
+   * @returns {Promise&lt;void>}
+   */
+  function sleep(ms, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (signal) signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new DOMException("Aborted", "AbortError"));
+      };
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  /**
+   * Call the Gemini Interactions API (directly with x-goog-api-key header or via proxy).
+   * Never retries 4xx client errors or user aborts.
+   * @param {Object} params
+   * @param {string} params.input
+   * @param {string} [params.systemInstruction]
+   * @param {Array&lt;Object>} [params.tools]
+   * @param {Object} [params.generationConfig]
+   * @param {Object} [params.responseFormat]
+   * @param {AbortSignal} [params.signal]
+   * @param {number} [params.maxAttempts]
+   * @param {number} [params.timeoutMs]
+   * @returns {Promise&lt;{ text: string, functionCalls: Array&lt;Object> }>}
+   */
+  async function callGeminiInteractions(params) {
+    const proxyUrl = getVar("proxy_gen_endpoint");
+    const apiKey = getVar("google_api_key");
+    const endpoint = getVar("interactions_endpoint") || DEFAULT_INTERACTIONS_ENDPOINT;
+    const model = getVar("model") || DEFAULT_MODEL;
+    const storeSetting = getVar("store_interactions");
+    const store = storeSetting === true || storeSetting === "true";
+
+    const useProxy = isConfiguredValue(proxyUrl);
+    if (!useProxy &amp;&amp; !isConfiguredValue(apiKey)) {
+      const err = new Error(
+        "Gemini API is not configured. Open Settings (gear icon) or set google_api_key / proxy_gen_endpoint in config.json."
+      );
+      err.retriable = false;
+      throw err;
+    }
+
+    const url = useProxy ? proxyUrl.trim() : endpoint.trim();
+    const headers = { "Content-Type": "application/json" };
+    if (!useProxy) {
+      headers["x-goog-api-key"] = apiKey.trim();
+    }
+
+    const payload = {
+      model,
+      input: String(params.input || ""),
+      store,
+    };
+    if (params.systemInstruction) {
+      payload.system_instruction = String(params.systemInstruction);
+    }
+    if (Array.isArray(params.tools) &amp;&amp; params.tools.length > 0) {
+      payload.tools = params.tools;
+    }
+    if (params.generationConfig &amp;&amp; Object.keys(params.generationConfig).length > 0) {
+      payload.generation_config = params.generationConfig;
+    }
+    if (params.responseFormat) {
+      payload.response_format = params.responseFormat;
+    }
+
+    const maxAttempts = Number(params.maxAttempts || DEFAULT_MAX_ATTEMPTS);
+    const timeoutMs = Number(params.timeoutMs || REQUEST_TIMEOUT_MS);
+
+    for (let attempt = 1; attempt &lt;= maxAttempts; attempt++) {
+      if (params.signal?.aborted) {
+        throw new DOMException("Request cancelled", "AbortError");
+      }
+
+      const attemptController = new AbortController();
+      const onParentAbort = () => attemptController.abort();
+      if (params.signal) {
+        params.signal.addEventListener("abort", onParentAbort, { once: true });
+      }
+      const timerId = setTimeout(() => attemptController.abort(), timeoutMs);
+
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(payload),
+          signal: attemptController.signal,
+        });
+
+        clearTimeout(timerId);
+        if (params.signal) params.signal.removeEventListener("abort", onParentAbort);
+
+        log(`Interactions API attempt ${attempt}: HTTP ${res.status}`);
+
+        if (isRetriableStatus(res.status)) {
+          const errText = await res.text().catch(() => "");
+          if (attempt >= maxAttempts) {
+            const err = new Error(`Gemini API returned HTTP ${res.status}: ${errText.slice(0, 300)}`);
+            err.retriable = false;
+            throw err;
+          }
+          const delay = 1000 * Math.pow(2, attempt - 1) + Math.random() * 400;
+          await sleep(delay, params.signal);
+          continue;
+        }
+
+        if (!res.ok) {
+          const errText = await res.text().catch(() => "");
+          const err = new Error(`Gemini API error (${res.status}): ${errText.slice(0, 300)}`);
+          err.retriable = false;
+          throw err;
+        }
+
+        const data = await res.json();
+        return parseInteractionsResponse(data);
+      } catch (err) {
+        clearTimeout(timerId);
+        if (params.signal) params.signal.removeEventListener("abort", onParentAbort);
+
+        if (params.signal?.aborted) {
+          throw err;
+        }
+        if (err &amp;&amp; err.retriable === false) {
+          throw err;
+        }
         if (attempt >= maxAttempts) {
+          throw new Error(`Gemini API request failed after ${maxAttempts} attempts: ${err?.message || err}`, {
+            cause: err,
+          });
+        }
+        const delay = 1000 * Math.pow(2, attempt - 1) + Math.random() * 400;
+        await sleep(delay, params.signal);
+      }
+    }
+
+    throw new Error("Gemini API request exhausted retries.");
+  }
+
+  /**
+   * Call an optional custom backend endpoint (if configured in config.json / settings).
+   * @param {Object&lt;string, any>} userQuery
+   * @param {AbortSignal} [signal]
+   * @returns {Promise&lt;any>}
+   */
+  async function callCustomEndpoint(userQuery, signal) {
+    const apiUrl = getVar("customendpoint_url");
+    if (!isConfiguredValue(apiUrl)) {
+      const err = new Error("customendpoint_url is not configured.");
+      err.retriable = false;
+      throw err;
+    }
+
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt &lt;= maxAttempts; attempt++) {
+      if (signal?.aborted) throw new DOMException("Request cancelled", "AbortError");
+      const attemptController = new AbortController();
+      const onParentAbort = () => attemptController.abort();
+      if (signal) signal.addEventListener("abort", onParentAbort, { once: true });
+      const timerId = setTimeout(() => attemptController.abort(), REQUEST_TIMEOUT_MS);
+
+      try {
+        const res = await fetch(apiUrl.trim(), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query: userQuery }),
+          signal: attemptController.signal,
+        });
+        clearTimeout(timerId);
+        if (signal) signal.removeEventListener("abort", onParentAbort);
+
+        if (isRetriableStatus(res.status)) {
+          if (attempt >= maxAttempts) {
+            const txt = await res.text().catch(() => "");
+            const err = new Error(`Custom endpoint HTTP ${res.status}: ${txt.slice(0, 300)}`);
+            err.retriable = false;
+            throw err;
+          }
+          await sleep(1000 * Math.pow(2, attempt - 1), signal);
+          continue;
+        }
+        if (!res.ok) {
           const txt = await res.text().catch(() => "");
-          throw new Error(`API call failed ${res.status}: ${txt}`);
+          const err = new Error(`Custom endpoint error (${res.status}): ${txt.slice(0, 300)}`);
+          err.retriable = false;
+          throw err;
         }
-        const delay = baseDelay * Math.pow(2, attempt - 1) + Math.random() * 500;
-        log(`Retriable status ${res.status}, backing off ${Math.round(delay)}ms`);
-        await new Promise(r => setTimeout(r, delay));
-        continue;
+        return await res.json();
+      } catch (err) {
+        clearTimeout(timerId);
+        if (signal) signal.removeEventListener("abort", onParentAbort);
+        if (signal?.aborted || err?.retriable === false || attempt >= maxAttempts) {
+          throw err;
+        }
+        await sleep(1000 * Math.pow(2, attempt - 1), signal);
       }
-
-      if (res.status >= 400 &amp;&amp; res.status &lt; 500 &amp;&amp; !res.ok) {
-        const txt = await res.text().catch(() => "");
-        throw new Error(`API call failed ${res.status}: ${txt}`);
-      }
-
-      if (!res.ok) {
-        const txt = await res.text().catch(() => "");
-        throw new Error(`API call failed ${res.status}: ${txt}`);
-      }
-
-      const result = await res.json();
-      try { log(`API raw response: ${JSON.stringify(result).slice(0, 2000)}`); } catch (e) { /* ignore stringify error */ }
-      if (result &amp;&amp; (result.text || result.functionCall)) return result;
-      const normalized = normalizeModelResult(result);
-      if (!normalized) throw new Error("Invalid response format from API.");
-      return normalized;
-    } catch (err) {
-      if (typeof window !== "undefined" &amp;&amp; window.clearTimeout &amp;&amp; timerId) window.clearTimeout(timerId);
-      if (err &amp;&amp; err.name === "AbortError") {
-        log(`Request aborted (likely timeout). Attempt ${attempt} of ${maxAttempts}.`);
-      }
-      const m = err &amp;&amp; err.message ? err.message : String(err);
-      log(`Attempt ${attempt}: error: ${m}`);
-      if (attempt >= maxAttempts) throw new Error(`Failed to call Gemini API after ${maxAttempts} attempts: ${m}`);
-      const backoff = baseDelay * Math.pow(2, attempt - 1) + Math.random() * 500;
-      await new Promise(r => setTimeout(r, backoff));
     }
   }
 
-  throw new Error("callGeminiAPI exhausted retries.");
-}
+  /* ============================
+     UI &amp; Accessibility Helpers
+     ============================ */
 
-/* ============================
-   Legacy custom endpoint
-   ============================ */
+  /**
+   * Announce status changes to assistive technology via ariaNotify() with ARIA live-region fallback.
+   * @param {string} message
+   */
+  function announceStatus(message) {
+    if (!message || typeof document === "undefined") return;
+    if (typeof document.ariaNotify === "function") {
+      try {
+        document.ariaNotify(message);
+        return;
+      } catch (_err) {
+        /* fall through to live region */
+      }
+    }
+    const live = document.getElementById("statusLive");
+    if (live) {
+      live.textContent = "";
+      live.textContent = message;
+    }
+  }
 
-/**
- * Call a legacy custom endpoint that returns preformatted analysis/draft.
- * @param {any} userQuery
- * @returns {Promise&lt;any>}
- */
-async function callCustomEndpoint(userQuery) {
-  const apiUrl = getVar("customendpoint_url");
-  if (!apiUrl) throw new Error("customendpoint_url not configured.");
-  const payload = { query: userQuery };
-  let attempts = 0, maxAttempts = 5, baseDelay = 1000;
-  while (attempts &lt; maxAttempts) {
+  /**
+   * Update the status container with normal or error styling.
+   * @param {string} msg
+   * @param {Object} [options]
+   * @param {boolean} [options.isError=false]
+   */
+  function setStatus(msg, options = {}) {
+    const rc = document.getElementById("responseContainer");
+    if (!rc) return;
+    rc.textContent = msg;
+    rc.classList.toggle("error", Boolean(options.isError));
+    if (options.isError) {
+      rc.setAttribute("role", "alert");
+    } else {
+      rc.setAttribute("role", "status");
+    }
+    announceStatus(msg);
+  }
+
+  /**
+   * Show or hide the persistent Undo bar when a Compose backup is available.
+   */
+  function updateUndoBarVisibility() {
+    if (typeof document === "undefined") return;
+    const bar = document.getElementById("undoBar");
+    if (!bar) return;
+    const show = Boolean(composeBackupStore.lastBackup) &amp;&amp; state.mode === "compose";
+    bar.classList.toggle("hidden", !show);
+  }
+
+  /**
+   * Update UI metadata badges (sentiment, urgency, intention) and urgency indicator color.
+   * @param {string} sentiment
+   * @param {string} urgency
+   * @param {string} intention
+   */
+  function setMetaData(sentiment, urgency, intention) {
+    const urgencyIndicator = document.getElementById("urgencyIndicator");
+    const sentimentEl = document.getElementById("sentiment");
+    const urgencyEl = document.getElementById("urgency");
+    const intentionEl = document.getElementById("intention");
+
+    if (sentimentEl) sentimentEl.textContent = sentiment || "—";
+    if (urgencyEl) urgencyEl.textContent = urgency || "—";
+    if (intentionEl) intentionEl.textContent = intention || "—";
+
+    if (urgencyIndicator) {
+      urgencyIndicator.classList.remove("high", "medium", "low", "unknown");
+      const normalized = String(urgency || "").trim().toLowerCase();
+      if (normalized.includes("high")) urgencyIndicator.classList.add("high");
+      else if (normalized.includes("medium")) urgencyIndicator.classList.add("medium");
+      else if (normalized.includes("low")) urgencyIndicator.classList.add("low");
+      else urgencyIndicator.classList.add("unknown");
+    }
+  }
+
+  /**
+   * Update mode pill badge in the header.
+   * @param {'none'|'unsupported'|'read'|'compose'} mode
+   */
+  function updateModeBadge(mode) {
+    const badge = document.getElementById("modeBadge");
+    if (!badge) return;
+    badge.classList.remove("mode-read", "mode-compose", "mode-idle");
+    if (mode === "compose") {
+      badge.textContent = "Compose · In-Place";
+      badge.classList.add("mode-compose");
+    } else if (mode === "read") {
+      badge.textContent = "Read Mode";
+      badge.classList.add("mode-read");
+    } else {
+      badge.textContent = "Standby";
+      badge.classList.add("mode-idle");
+    }
+  }
+
+  /**
+   * Append a message bubble to the chat history DOM.
+   * @param {string} text
+   * @param {'user'|'ai'} sender
+   * @param {Object} [options]
+   * @param {boolean} [options.loading=false]
+   * @returns {HTMLElement|null}
+   */
+  function appendMessage(text, sender, options = {}) {
+    const history = document.getElementById("chatHistory");
+    if (!history) return null;
+    const el = document.createElement("div");
+    el.classList.add("message", `${sender}-message`);
+    if (options.loading) el.classList.add("loading");
+    el.dataset.sender = sender;
+    el.textContent = text;
+    history.appendChild(el);
+    while (history.children.length > CHAT_HISTORY_DOM_CAP) {
+      history.removeChild(history.firstChild);
+    }
+    history.scrollTop = history.scrollHeight;
+    return el;
+  }
+
+  /**
+   * Clear chat UI and in-memory turn history.
+   */
+  function clearChatHistory() {
+    state.conversation = [];
+    const history = document.getElementById("chatHistory");
+    if (history) history.textContent = "";
+  }
+
+  /**
+   * Record a turn in the bounded per-item chat memory.
+   * @param {'user'|'assistant'} role
+   * @param {string} text
+   */
+  function recordConversationTurn(role, text) {
+    const trimmed = String(text || "").trim();
+    if (!trimmed) return;
+    state.conversation.push({ role, text: trimmed });
+    const maxEntries = CHAT_MEMORY_TURNS * 2;
+    if (state.conversation.length > maxEntries) {
+      state.conversation = state.conversation.slice(-maxEntries);
+    }
+  }
+
+  /**
+   * Format recent conversation history for prompt context.
+   * @returns {string}
+   */
+  function formatConversationHistory() {
+    if (state.conversation.length === 0) return "";
+    const lines = state.conversation.map((turn) =>
+      `${turn.role === "user" ? "User" : "Assistant"}: ${turn.text}`
+    );
+    return `RECENT_CONVERSATION:\n${lines.join("\n")}\n\n`;
+  }
+
+  /* ============================
+     Office Theme Synchronization
+     ============================ */
+
+  /**
+   * Apply Office theme colors onto CSS custom properties while preserving card surface contrast.
+   * @param {Object} theme
+   */
+  function applyOfficeThemeVars(theme) {
+    if (!theme || typeof document === "undefined") return;
     try {
-      attempts++;
-      const res = await fetchWithTimeout(apiUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }, REQUEST_TIMEOUT_MS);
-      log(`Attempt ${attempts}: custom endpoint ${res.status}`);
-      if (isRetriableStatus(res.status)) {
-        const delay = baseDelay * Math.pow(2, attempts - 1) + Math.random() * 1000;
-        await new Promise(r => setTimeout(r, delay));
-        continue;
+      const rootStyle = document.documentElement.style;
+      if (theme.bodyBackgroundColor &amp;&amp; String(theme.bodyBackgroundColor).trim()) {
+        rootStyle.setProperty("--bg", theme.bodyBackgroundColor.trim());
       }
-      if (!res.ok) {
-        const txt = await res.text();
-        throw new Error(`API call failed ${res.status}: ${txt}`);
+      if (theme.bodyForegroundColor &amp;&amp; String(theme.bodyForegroundColor).trim()) {
+        rootStyle.setProperty("--text", theme.bodyForegroundColor.trim());
       }
-      const result = await res.json();
-      if (!result) throw new Error("Invalid response format from custom endpoint.");
-      return result;
+      if (theme.controlBackgroundColor &amp;&amp; String(theme.controlBackgroundColor).trim()) {
+        rootStyle.setProperty("--surface", theme.controlBackgroundColor.trim());
+      }
+      if (theme.bodyBorderColor &amp;&amp; String(theme.bodyBorderColor).trim()) {
+        rootStyle.setProperty("--border", theme.bodyBorderColor.trim());
+      }
     } catch (err) {
-      log(`Attempt ${attempts}: custom endpoint error: ${err &amp;&amp; err.message}`);
-      if (attempts >= maxAttempts) throw err;
+      log(`applyOfficeThemeVars failed: ${err?.message || err}`);
     }
   }
-}
 
-/* ============================
-   Email helpers (openComposeWithHtml RETAINED)
-   ============================ */
-
-/**
- * Get email body text for the given item.
- * @param {Office.Item} item
- * @returns {Promise&lt;string>}
- */
-async function getEmailBody(item) {
-  return new Promise((resolve, reject) => {
-    if (item.body?.getAsync) {
-      item.body.getAsync(Office.CoercionType.Text, (r) => {
-        if (r.status === Office.AsyncResultStatus.Succeeded) resolve(r.value);
-        else reject(r.error);
+  /**
+   * Register Office theme change listener when supported by the host.
+   */
+  function registerThemeChangeHandler() {
+    try {
+      const mailbox = root.Office?.context?.mailbox;
+      if (!mailbox || !root.Office.EventType?.OfficeThemeChanged) return;
+      mailbox.addHandlerAsync(Office.EventType.OfficeThemeChanged, (eventArgs) => {
+        applyOfficeThemeVars(eventArgs?.officeTheme);
       });
-    } else resolve("");
-  });
-}
-
-/**
- * Suggest a reply subject derived from item.
- * @param {Office.Item} item
- * @returns {string}
- */
-function getSuggestedSubjectFromItem(item) {
-  try {
-    const s = item?.subject?.toString ? item.subject.toString() : item?.subject || "";
-    return s ? `Re: ${s}` : "Reply";
-  } catch (e) { return "Reply"; }
-}
-
-/* ============================
-   Email helpers (openComposeWithHtml RETAINED)
-   ============================ */
-
-// ... (other helper functions)
-
-/**
- * Open a new compose window with a draft body.
- * @param {Office.Item} originalItem - The item to reply to/forward from.
- * @param {string} htmlBody - The HTML body of the new draft.
- * @param {string} subject - The subject for the new draft.
- * @returns {Promise&lt;void>}
- */
-/**
- * Open a compose window populated with provided HTML.
- * Tries displayReplyAllForm, then displayReplyForm, then displayNewMessageForm.
- * Resolves true when a compose window was opened, false when no compose API was available,
- * and rejects only on unexpected fatal errors.
- * @param {Office.Item|null|undefined} originalItem
- * @param {string} htmlBody
- * @param {string} [subject]
- * @returns {Promise&lt;boolean>}
- */
-function openComposeWithHtml(originalItem, htmlBody, subject) {
-  return new Promise((resolve, reject) => {
-    try {
-      const item = originalItem || Office?.context?.mailbox?.item || null;
-      const safeHtml = String(htmlBody || "&lt;p>&lt;/p>");
-      const safeSubject = subject || (item &amp;&amp; typeof item.subject === "string" ? `Re: ${item.subject}` : "Draft");
-
-      // If we have an item and replyAll is supported, prefer replyAll (keeps threading)
-      if (item &amp;&amp; typeof item.displayReplyAllForm === "function") {
-        try {
-          item.displayReplyAllForm({ htmlBody: safeHtml }, (asyncResult) => {
-            if (asyncResult &amp;&amp; asyncResult.status === Office.AsyncResultStatus.Succeeded) {
-              log("displayReplyAllForm succeeded (compose opened).");
-              return resolve(true);
-            }
-            log("displayReplyAllForm failed: " + (asyncResult?.error?.message || "unknown"));
-            // fall through to next option
-            attemptDisplayNewMessage();
-          });
-          return;
-        } catch (err) {
-          log("displayReplyAllForm threw: " + (err &amp;&amp; err.message));
-          // fall through
-        }
-      }
-
-      // If we have an item and reply is supported, try reply
-      if (item &amp;&amp; typeof item.displayReplyForm === "function") {
-        try {
-          item.displayReplyForm({ htmlBody: safeHtml }, (asyncResult) => {
-            if (asyncResult &amp;&amp; asyncResult.status === Office.AsyncResultStatus.Succeeded) {
-              log("displayReplyForm succeeded (compose opened).");
-              return resolve(true);
-            }
-            log("displayReplyForm failed: " + (asyncResult?.error?.message || "unknown"));
-            attemptDisplayNewMessage();
-          });
-          return;
-        } catch (err) {
-          log("displayReplyForm threw: " + (err &amp;&amp; err.message));
-          // fall through
-        }
-      }
-
-      // Try global new message form
-      function attemptDisplayNewMessage() {
-        try {
-          if (typeof Office?.context?.mailbox?.displayNewMessageForm === "function") {
-            Office.context.mailbox.displayNewMessageForm({ htmlBody: safeHtml, subject: safeSubject }, (asyncResult2) => {
-              if (asyncResult2 &amp;&amp; asyncResult2.status === Office.AsyncResultStatus.Succeeded) {
-                log("displayNewMessageForm succeeded (compose opened).");
-                return resolve(true);
-              }
-              log("displayNewMessageForm failed: " + (asyncResult2?.error?.message || "unknown"));
-              // final fallback: inject into UI for manual copy
-              return fallbackInject();
-            });
-            return;
-          }
-        } catch (err) {
-          log("displayNewMessageForm threw: " + (err &amp;&amp; err.message));
-        }
-        // If displayNewMessageForm not available, fallback
-        fallbackInject();
-      }
-
-      function fallbackInject() {
-        try {
-          const rc = document.getElementById("responseContainer");
-          if (rc) {
-            rc.innerHTML = safeHtml;
-            rc.setAttribute("role", "alert");
-            log("Injected HTML into responseContainer for manual copy.");
-            return resolve(true);
-          }
-        } catch (err) { log("fallbackInject failed: " + (err &amp;&amp; err.message)); }
-        log("No compose API available and no UI to inject into.");
-        return resolve(false);
-      }
-
-      // If no item and none of the APIs were available, attempt displayNewMessageForm directly
-      attemptDisplayNewMessage();
     } catch (err) {
-      log("openComposeWithHtml fatal error: " + (err &amp;&amp; err.message));
-      reject(err);
-    }
-  });
-}
-
-/* ============================
-   Helper: apply assistant HTML from text
-   ============================ */
-
-/**
- * Parse assistant text for a fenced HTML block or embedded HTML and apply it to compose.
- * Returns true when applied (setAsync succeeded or new window opened), false otherwise.
- * @param {string} assistantText
- * @param {Office.Item} item
- * @returns {Promise&lt;boolean>}
- */
-async function applyAssistantHtmlFromText(assistantText, item) {
-  if (!assistantText || typeof assistantText !== "string") return false;
-
-  // 1) Look for a fenced html block first: ```html ... ```
-  const fencedMatch = assistantText.match(/```html\s*([\s\S]*?)\s*```/i);
-  if (fencedMatch &amp;&amp; fencedMatch[1]) {
-    const html = fencedMatch[1].trim();
-    try {
-      await applyComposeHtml(html, { createBackup: true });
-      return true;
-    } catch (e) {
-      log("applyAssistantHtmlFromText failed (fenced HTML) via setAsync; falling back to new window: " + (e &amp;&amp; e.message));
-      try {
-        const cleaned = sanitizeHtml(html);
-        openComposeWithHtml(item, cleaned, getSuggestedSubjectFromItem(item));
-        draft = html;
-        showUndoToast();
-        return true;
-      } catch (openErr) {
-        log("Fallback openComposeWithHtml failed: " + (openErr &amp;&amp; openErr.message));
-        return false;
-      }
+      log(`registerThemeChangeHandler unavailable: ${err?.message || err}`);
     }
   }
 
-  // 2) Look for any triple-quoted HTML payload r'''...''' or r"""..."""
-  let m = assistantText.match(/r'''([\s\S]*?)'''/i) || assistantText.match(/r"""([\s\S]*?)"""/i);
-  if (m &amp;&amp; m[1]) {
-    const html = m[1].trim();
-    try {
-      await applyComposeHtml(html, { createBackup: true });
-      return true;
-    } catch (e) {
-      log("applyAssistantHtmlFromText failed (triple quoted) via setAsync; falling back to new window: " + (e &amp;&amp; e.message));
-      try {
-        const cleaned = sanitizeHtml(html);
-        openComposeWithHtml(item, cleaned, getSuggestedSubjectFromItem(item));
-        draft = html;
-        showUndoToast();
-        return true;
-      } catch (openErr) {
-        log("Fallback openComposeWithHtml failed: " + (openErr &amp;&amp; openErr.message));
-        return false;
-      }
-    }
-  }
+  /* ============================
+     Core Workflows: Triage, Draft, Chat
+     ============================ */
 
-  // 3) Look for "body='...'" or html_content='...' or newHtmlContent='...' inside the assistant output
-  m = assistantText.match(/(?:body|html_content|newHtmlContent)\s*=\s*'(.*?)'/i) || assistantText.match(/(?:body|html_content|newHtmlContent)\s*=\s*"(.*?)"/i);
-  if (m &amp;&amp; m[1]) {
-    const html = m[1].trim();
-    try {
-      await applyComposeHtml(html, { createBackup: true });
-      return true;
-    } catch (e) {
-      log("applyAssistantHtmlFromText failed (arg match) via setAsync; falling back to new window: " + (e &amp;&amp; e.message));
-      try {
-        const cleaned = sanitizeHtml(html);
-        openComposeWithHtml(item, cleaned, getSuggestedSubjectFromItem(item));
-        draft = html;
-        showUndoToast();
-        return true;
-      } catch (openErr) {
-        log("Fallback openComposeWithHtml failed: " + (openErr &amp;&amp; openErr.message));
-        return false;
-      }
-    }
-  }
-
-  // 4) Fallback: if the assistant text contains substantial HTML tags, extract and apply the HTML chunk
-  const idx = assistantText.indexOf("&lt;");
-  if (idx >= 0) {
-    const htmlCandidate = assistantText.slice(idx);
-    const endIdx = htmlCandidate.lastIndexOf(">");
-    const snippet = endIdx > 0 ? htmlCandidate.slice(0, endIdx + 1) : htmlCandidate;
-    if (snippet.length > 40) {
-      try {
-        await applyComposeHtml(snippet, { createBackup: true });
-        return true;
-      } catch (e) {
-        log("applyAssistantHtmlFromText failed (snippet) via setAsync; falling back to new window: " + (e &amp;&amp; e.message));
-        try {
-          const cleaned = sanitizeHtml(snippet);
-          openComposeWithHtml(item, cleaned, getSuggestedSubjectFromItem(item));
-          draft = cleaned;
-          showUndoToast();
-          return true;
-        } catch (openErr) {
-          log("Fallback openComposeWithHtml failed: " + (openErr &amp;&amp; openErr.message));
-          return false;
-        }
-      }
-    }
-  }
-
-  return false;
-}
-
-/* ============================
-   Chat handling with robust fallback
-   ============================ */
-
-// Helper to check for editing intent in the user's query
-const EDITING_INTENT_PATTERN = /(change|edit|modify|rewrite|update|remove|add|summarize|alter)/i;
-let sending = false;
-
-/**
- * Handle chat send and apply function-calls if returned.
- * Includes a robust fallback when model refuses to call the tool.
- * @returns {Promise&lt;void>}
- */
-async function handleChatQuery() {
-  const input = document.getElementById("chatInput");
-  const sendBtn = document.getElementById("chatSendBtn");
-  if (!input || !sendBtn) return;
-  const userQuery = input.value.trim();
-  if (!userQuery || sending) return;
-
-  sending = true;
-  sendBtn.disabled = true;
-  input.disabled = true;
-  input.value = "";
-  appendMessage(userQuery, "user");
-  const thinkingEl = appendMessage("Thinking...", "ai");
-
-  try {
-    // 1. Context Gathering:
-    const item = Office?.context?.mailbox?.item;
-    const isReadMode = item?.itemType === Office.MailboxEnums.ItemType.Message;
-    
-    // FIX: Use the global 'draft' as the single source of truth for the editable content.
-    // Only fetch live content if 'draft' is empty (i.e., the very first chat turn).
-    let editableContent = draft; 
-    
-    if (!editableContent) {
-      editableContent = await getCurrentComposeHtml() || "";
-    }
-
-    let contextPrefix = editableContent ? `CURRENT_DRAFT_HTML:\n${editableContent}\n\n` : "";
-
-    // The original email body is included as separate CONTEXT, NEVER as the editable draft.
-    if (isReadMode) {
-        const emailBody = (await getEmailBody(item)).trim();
-        const name = item.from?.displayName || item.from?.emailAddress || "Sender";
-
-        contextPrefix +=
-            `INCOMING_EMAIL_FROM: ${name}\n` +
-            `INCOMING_EMAIL_BODY:\n${emailBody}\n\n`;
-    }
-    
-    // 2. API Call (Injection and Execution)
-    const intentToEdit = EDITING_INTENT_PATTERN.test(userQuery);
-    let specialInstruction = "";
-    
-    if (intentToEdit) {
-        // Strong instruction to suppress conversational text and force tool/draft output
-        specialInstruction = "You have detected an editing request. You MUST respond with a setDraftBody function call or the draft body HTML/JSON wrapped in fences. DO NOT reply with conversational text or apologies. Be concise and execute the task.";
-    }
-
-    const chatSystemInstruction = getVar("chatSystemPrompt") || editSystemInstruction;
-    const combinedQuery = `${contextPrefix}${userQuery}\n\n${specialInstruction}\n\nYou have access to setDraftBody; return JSON when editing.`;
-
-    const raw = await callGeminiAPI(combinedQuery, chatSystemInstruction, { timeoutMs: REQUEST_TIMEOUT_MS });
-    const normalized = raw &amp;&amp; (raw.text || raw.functionCall) ? raw : normalizeModelResult(raw);
-    if (!normalized) {
-      if (thinkingEl) thinkingEl.textContent = "Error: unexpected assistant response format.";
+  /**
+   * Analyze a received email in Read mode using a single structured-output Gemini call
+   * (or the configured custom endpoint).
+   * @param {any} item
+   * @param {number} loadVersion
+   * @param {AbortSignal} signal
+   * @returns {Promise&lt;void>}
+   */
+  async function analyzeReadEmail(item, loadVersion, signal) {
+    if (!hasConfiguredBackend()) {
+      setMetaData("—", "—", "—");
+      setStatus("Configure your Gemini API key or proxy in Settings (gear icon) to analyze emails.");
       return;
     }
 
-    // 3. Handle successful function call (preferred path)
-    if (normalized.functionCall &amp;&amp; normalized.functionCall.name === "setDraftBody") {
-      
-      // === CLIENT-SIDE TOOL GUARDRAIL ===
-      if (!intentToEdit) { 
-        log("Ignoring setDraftBody tool call: No editing intent in user query.");
-        delete normalized.functionCall; 
-      } else {
-        // Intent confirmed: proceed with tool execution
-        const args = normalized.functionCall.args || {};
-        const html = args.htmlContent || args.html || args.content || "";
-        if (!html) {
-          if (thinkingEl) thinkingEl.textContent = "Assistant attempted to modify draft but returned no content.";
-        } else {
-          try {
-            await applyComposeHtml(html, { createBackup: true });
-            draft = html; // CRITICAL: Update global draft state
-            if (thinkingEl) thinkingEl.textContent = "Draft updated in compose window.";
-            showUndoToast();
-          } catch (e) {
-            // FALLBACK RETAINED: Open in new compose window if setAsync fails
-            log("applyComposeHtml failed; falling back to openComposeWithHtml: " + (e &amp;&amp; e.message));
-            draft = html;
-            const cleaned = sanitizeHtml(html);
-            try {
-              const item = Office?.context?.mailbox?.item;
-              if (item) openComposeWithHtml(item, cleaned, getSuggestedSubjectFromItem(item));
-              if (thinkingEl) thinkingEl.textContent = "Draft created (fallback). Opening compose window...";
-              showUndoToast();
-            } catch (openErr) {
-              log("Fallback openComposeWithHtml failed: " + (openErr &amp;&amp; openErr.message));
-              if (thinkingEl) thinkingEl.textContent = "Failed to apply draft. See console.";
-            }
-          }
-        }
-        return; 
-      }
-    }
-
-    // 4. Robust Fallback: Model returned text (or tool call was ignored)
-    let textFallback = extractModelText(normalized) || "";
-    if (textFallback) {
-        
-      if (intentToEdit) {
-          
-          // Check for the conversational refusal *and* extract the following draft.
-          const refusalPattern = /I (am|am not) able to modify|tool (is|is not) available|I cannot modify|here is the (draft|reply|suggestion)[:\s]*/i;
-          const refusalMatch = textFallback.match(refusalPattern);
-          if (refusalMatch) {
-              const postRefusalContent = textFallback.substring(refusalMatch.index + refusalMatch[0].length).trim();
-              if (postRefusalContent.length > 50) {
-                  textFallback = postRefusalContent;
-                  log("Overrode textFallback with content found after conversational refusal.");
-              }
-          }
-          
-          // Attempt 1: Check for embedded JSON
-          const parsed = tryParseJsonFromText(textFallback);
-          if (parsed &amp;&amp; parsed.function === "setDraftBody" &amp;&amp; parsed.args?.htmlContent) {
-            const html = parsed.args.htmlContent;
-            try {
-              await applyComposeHtml(html, { createBackup: true });
-              draft = html; // CRITICAL: Update global draft state
-              showUndoToast();
-              if (thinkingEl) thinkingEl.textContent = parsed.explanation || "Draft updated via fallback (embedded JSON).";
-            } catch (e) {
-              // FALLBACK RETAINED: Open in new compose window
-              draft = html;
-              const cleaned = sanitizeHtml(html);
-              const item2 = Office?.context?.mailbox?.item;
-              if (item2) openComposeWithHtml(item2, cleaned, getSuggestedSubjectFromItem(item2));
-              showUndoToast();
-              if (thinkingEl) thinkingEl.textContent = "Draft created (fallback, embedded JSON).";
-            }
-            return;
-          }
-          
-          // Attempt 2: Try to apply any embedded HTML
-          const applied = await applyAssistantHtmlFromText(textFallback, item);
-          if (applied) {
-            if (thinkingEl) thinkingEl.textContent = "Applied assistant's suggested draft (embedded HTML).";
-            // FIX: Use getCurrentComposeHtml to update local draft variable
-            draft = (await getCurrentComposeHtml()) || draft; 
-            return;
-          }
-
-          // Attempt 3: Final heuristic - if the text is long (>50 chars), assume it's a draft and try to apply it
-          if (textFallback.length > 50) {
-            const cleanedHtml = sanitizeHtml(removeHtmlFences(textFallback));
-            try {
-              await applyComposeHtml(cleanedHtml, { createBackup: true });
-              draft = cleanedHtml; // CRITICAL: Update global draft state
-              showUndoToast();
-              if (thinkingEl) thinkingEl.textContent = "Applied assistant's suggested draft (long text).";
-            } catch (e) {
-              // FALLBACK RETAINED: Open in new compose window
-              const item3 = Office?.context?.mailbox?.item;
-              if (item3) openComposeWithHtml(item3, cleanedHtml, getSuggestedSubjectFromItem(item3));
-              draft = cleanedHtml;
-              showUndoToast();
-              if (thinkingEl) thinkingEl.textContent = "Opened compose with assistant's suggestion (long text fallback).";
-            }
-            return;
-          }
-      }
-
-      // 5. Default Chat Reply
-      const replyText = extractModelText(normalized) || "I couldn't generate a response.";
-      if (thinkingEl) thinkingEl.textContent = replyText;
-    }
-
-  } catch (err) {
-    const history = document.getElementById("chatHistory");
-    if (history?.lastChild) history.lastChild.textContent = "Error: Could not connect to the assistant.";
-    console.error("Chat API error:", err);
-  } finally {
-    sending = false;
-    sendBtn.disabled = false;
-    input.disabled = false;
-    input.focus();
-    const history = document.getElementById("chatHistory");
-    if (history) history.scrollTop = history.scrollHeight;
-  }
-}
-
-/* ============================
-   Fail-safe chat UI bootstrap
-   ============================ */
-
-(function ensureChatUiExistsAndWireSafely() {
-  try {
-    if (!document.getElementById("chatContent")) {
-      const container = document.createElement("div");
-      container.id = "chatContent";
-      container.className = "chat-content hidden";
-      container.innerHTML = '&lt;div id="chatHistory" class="chat-history">&lt;/div>&lt;div class="chat-input-area">&lt;input type="text" id="chatInput" placeholder="Ask a question..." aria-label="Chat input">&lt;button id="chatSendBtn" class="primary">Send&lt;/button>&lt;/div>';
-      const chatbotCard = document.querySelector(".chatbot-card") || document.body;
-      chatbotCard.appendChild(container);
-      log("Fail-safe created minimal #chatContent");
-    } else {
-      const cc = document.getElementById("chatContent");
-      if (!document.getElementById("chatHistory")) { const h = document.createElement("div"); h.id="chatHistory"; h.className="chat-history"; cc.insertBefore(h, cc.firstChild); }
-      if (!document.getElementById("chatInput")) { const i = document.createElement("input"); i.type="text"; i.id="chatInput"; i.placeholder="Ask a question..."; cc.appendChild(i); }
-      if (!document.getElementById("chatSendBtn")) { const b = document.createElement("button"); b.id="chatSendBtn"; b.className="primary"; b.textContent="Send"; cc.appendChild(b); }
-    }
-    const header = document.querySelector(".chat-header");
-    const toggleBtn = document.getElementById("toggleChatBtn");
-    const chatContent = document.getElementById("chatContent");
-    if (header &amp;&amp; toggleBtn &amp;&amp; chatContent) {
-      header.setAttribute("role","button"); header.tabIndex = 0;
-      header.addEventListener("click", () => {
-        const nowHidden = chatContent.classList.toggle("hidden");
-        toggleBtn.setAttribute("aria-expanded", String(!nowHidden));
-        if (!nowHidden) document.getElementById("chatInput")?.focus();
-      });
-      header.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); header.click(); } });
-      toggleBtn.addEventListener("click", () => header.click());
-    }
-    const sendBtn = document.getElementById("chatSendBtn");
-    if (sendBtn) { sendBtn.removeEventListener("click", handleChatQuery); sendBtn.addEventListener("click", handleChatQuery); }
-    const input = document.getElementById("chatInput");
-    if (input) input.addEventListener("keydown", (e) => { if (e.key === "Enter" &amp;&amp; !e.shiftKey) { e.preventDefault(); handleChatQuery(); } });
-  } catch (e) { console.warn("Fail-safe bootstrap failed", e); }
-})();
-
-/* ============================
-   DOMContent loaded wiring
-   ============================ */
-
-document.addEventListener("DOMContentLoaded", () => {
-  try { registerThemeChangeHandler(); } catch (e) { /* ignore error */ }
-  const btnQuickReply = document.getElementById("btnQuickReply"); if (btnQuickReply) btnQuickReply.disabled = true;
-  const infoBtn = document.querySelector(".infoBtn");
-  if (infoBtn) infoBtn.addEventListener("click", () => { try { const helpUrl = getVar("helpUrl"); if (helpUrl) window.open(helpUrl, "_blank", "noopener,noreferrer"); else { const w = window.open("", "Info", "width=400,height=250"); if (w) { w.document.write("&lt;!doctype html>&lt;html>&lt;body style='font-family:system-ui;padding:1em;'>&lt;h2>CommsAssist&lt;/h2>&lt;p>Select an email to start.&lt;/p>&lt;/body>&lt;/html>"); w.document.close(); } } } catch (e) { console.error("Failed to open help", e); showError("Failed to open help link."); } });
-  document.getElementById("chatSendBtn")?.addEventListener("click", handleChatQuery);
-});
-
-/* ============================
-   Office onReady main flow
-   ============================ */
-
-/**
- * Main entry for the Office Add-in.
- * @param {Office.OnReadyInfo} info
- */
-Office.onReady(async (info) => {
-  log("Office.js ready");
-  try { await loadConfig("config/config.json"); log("Config loaded"); } catch (e) { console.warn("Config load failed", e); }
-  if (info) log(`Host: ${info.host}, Platform: ${info.platform}`);
-  try { const theme = Office.context.officeTheme; if (theme) applyOfficeThemeVars(theme); } catch (e) { /* ignore theme apply error */ }
-
-  const item = Office.context?.mailbox?.item;
-  const sentimentPrompt = getVar("sentimentPrompt");
-  const urgencyPrompt = getVar("urgencyPrompt");
-  const intentionPrompt = getVar("intentionPrompt");
-  const customEndpointUrl = getVar("customendpoint_url");
-
-  if (!item) {
-    log("No mail item present");
-    document.getElementById("sentimentContent")?.classList.add("hidden");
-    document.getElementById("btnQuickReply")?.setAttribute("disabled","true");
-    const rc = document.getElementById("responseContainer");
-    if (rc) rc.textContent = "This add-in only works with email messages.";
-    return;
-  }
-
-  const isReadMode = item.itemType === Office.MailboxEnums.ItemType.Message;
-  const isComposeMode = item.itemType === Office.MailboxEnums.ItemType.MessageCompose;
-
-  if (isReadMode) {
-    log("READ mode");
-    document.getElementById("sentimentContent")?.classList.remove("hidden");
-    const quickBtn = document.getElementById("btnQuickReply"); if (quickBtn) quickBtn.disabled = false;
-    const emailBody = (await getEmailBody(item)).trim();
-    const rc = document.getElementById("responseContainer"); if (rc) rc.innerHTML = "Analyzing email content, please wait...";
-    let name = ""; if (item.from) name = item.from.displayName || item.from.emailAddress || "";
+    setStatus("Analyzing email...");
 
     try {
-      if (customEndpointUrl !== "") {
-        const q = { fromEmailAddress: name, subject: item.subject || "Unknown", body: emailBody };
-        const r = await callCustomEndpoint(q);
-        log(`Custom endpoint response: ${JSON.stringify(r)}`);
-        const sentiment = r?.response?.metadata?.email_sentiment ?? "Unknown";
-        const urgency = r?.response?.metadata?.email_urgency ?? "Unknown";
-        const intention = r?.response?.metadata?.email_intention ?? "Unknown";
-        draft = removeHtmlFences(r?.response?.answer?.email_draft ?? "");
-        if (rc) rc.innerHTML = "Analysis complete. Click Quick Reply to generate a draft.";
-        if (typeof window !== "undefined" &amp;&amp; typeof window.setMetaData === "function") window.setMetaData(sentiment, urgency, intention);
-        else setMetaDataLocal(sentiment, urgency, intention);
-      } else {
-        let sentiment = "Unknown", urgency = "Unknown", intention = "Unknown";
-        try {
-          const prompt = `From: ${name}\nBody: ${emailBody}`;
-          const raw = await callGeminiAPI(prompt, sentimentPrompt, { timeoutMs: REQUEST_TIMEOUT_MS });
-          sentiment = extractModelText(raw) || "Unknown"; log(`Sentiment: ${sentiment}`);
-        } catch (e) { log("Sentiment analysis failed: " + (e &amp;&amp; e.message)); }
-        try {
-          const prompt = `From: ${name}\nBody: ${emailBody}`;
-          const raw = await callGeminiAPI(prompt, urgencyPrompt, { timeoutMs: REQUEST_TIMEOUT_MS });
-          urgency = extractModelText(raw) || "Unknown"; log(`Urgency: ${urgency}`);
-        } catch (e) { log("Urgency analysis failed: " + (e &amp;&amp; e.message)); }
-        try {
-          const prompt = `From: ${name}\nBody: ${emailBody}`;
-          const raw = await callGeminiAPI(prompt, intentionPrompt, { timeoutMs: REQUEST_TIMEOUT_MS });
-          intention = extractModelText(raw) || "Unknown"; log(`Intention: ${intention}`);
-        } catch (e) { log("Intention analysis failed: " + (e &amp;&amp; e.message)); }
-        if (rc) rc.innerHTML = "Analysis complete. Click Quick Reply to generate a draft.";
-        if (typeof window !== "undefined" &amp;&amp; typeof window.setMetaData === "function") window.setMetaData(sentiment, urgency, intention);
-        else setMetaDataLocal(sentiment, urgency, intention);
+      const [bodyText, subject, sender] = await Promise.all([
+        getItemBodyText(item),
+        getItemSubject(item),
+        getItemSender(item),
+      ]);
+      if (loadVersion !== state.loadVersion) return;
+
+      const trimmedBody = bodyText.trim();
+      if (!trimmedBody) {
+        setMetaData("Neutral", "Low", "Other");
+        setStatus("Email body is empty. Use Quick Reply or Chat to draft a response.");
+        return;
       }
-    } catch (e) {
-      log("Error calling endpoint: " + (e &amp;&amp; e.message));
-      console.error("Error calling endpoint", e);
-      showError("Analysis failed. See console for details.");
+
+      const customEndpointUrl = getVar("customendpoint_url");
+      if (isConfiguredValue(customEndpointUrl)) {
+        const resp = await callCustomEndpoint(
+          { fromEmailAddress: sender, subject: subject || "Unknown", body: trimmedBody },
+          signal
+        );
+        if (loadVersion !== state.loadVersion) return;
+        const sentiment = resp?.response?.metadata?.email_sentiment || "Neutral";
+        const urgency = resp?.response?.metadata?.email_urgency || "Low";
+        const intention = resp?.response?.metadata?.email_intention || "Other";
+        state.draft = sanitizeHtml(resp?.response?.answer?.email_draft || "");
+        setMetaData(sentiment, urgency, intention);
+        setStatus("Analysis complete. Click Quick Reply to open a suggested draft.");
+        return;
+      }
+
+      const analysisPrompt = getVar("analysisPrompt") || FALLBACK_ANALYSIS_PROMPT;
+      const result = await callGeminiInteractions({
+        input: `From: ${sender || "Unknown"}\nSubject: ${subject || "(No subject)"}\n\nBody:\n${trimmedBody}`,
+        systemInstruction: analysisPrompt,
+        responseFormat: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              sentiment: { type: "string", enum: ["Positive", "Neutral", "Negative"] },
+              urgency: { type: "string", enum: ["High", "Medium", "Low"] },
+              intention: {
+                type: "string",
+                enum: [
+                  "Requesting Help",
+                  "Providing Information",
+                  "IT Issue",
+                  "HR Query",
+                  "Customer Request",
+                  "Other",
+                ],
+              },
+            },
+            required: ["sentiment", "urgency", "intention"],
+          },
+        },
+        signal,
+      });
+
+      if (loadVersion !== state.loadVersion) return;
+
+      let parsed = { sentiment: "Neutral", urgency: "Low", intention: "Other" };
+      if (result.text) {
+        try {
+          parsed = { ...parsed, ...JSON.parse(result.text) };
+        } catch (_err) {
+          log(`Could not parse structured analysis JSON: ${result.text}`);
+        }
+      }
+
+      setMetaData(parsed.sentiment, parsed.urgency, parsed.intention);
+      setStatus("Analysis complete. Click Quick Reply or ask Chat to draft a reply.");
+    } catch (err) {
+      if (err?.name === "AbortError" || loadVersion !== state.loadVersion) return;
+      log(`Email analysis failed: ${err?.message || err}`);
+      setMetaData("—", "—", "—");
+      setStatus(`Analysis failed: ${err?.message || "Unknown error"}`, { isError: true });
+    }
+  }
+
+  /**
+   * Apply model function calls (setDraftBody / setSubject) in Compose mode (in place)
+   * or open a reply form in Read mode.
+   * @param {Array&lt;Object>} functionCalls
+   * @param {Object} [options]
+   * @param {boolean} [options.replyAll=false]
+   * @returns {Promise&lt;{ applied: boolean, message: string }>}
+   */
+  async function executeToolCalls(functionCalls, options = {}) {
+    const item = getMailboxItem();
+    const mode = getItemMode(item);
+    let updatedBody = false;
+    let updatedSubject = false;
+    let summaryText = "";
+
+    for (const fc of functionCalls) {
+      if (fc.name === "setDraftBody") {
+        const html = fc.args?.htmlContent || fc.args?.html || fc.args?.body || "";
+        if (!html) continue;
+        if (fc.args?.summary) summaryText = String(fc.args.summary);
+
+        if (mode === "compose") {
+          await applyComposeHtml(html, { createBackup: true, preserveQuotedThread: true });
+          updatedBody = true;
+        } else if (mode === "read") {
+          state.draft = sanitizeHtml(plainTextToHtml(html));
+          await openReplyFormFromReadMode(item, state.draft, { replyAll: Boolean(options.replyAll) });
+          updatedBody = true;
+        }
+      } else if (fc.name === "setSubject" &amp;&amp; mode === "compose") {
+        const newSubject = fc.args?.subject;
+        if (typeof newSubject === "string" &amp;&amp; newSubject.trim()) {
+          if (!updatedBody) await composeBackupStore.saveBackup();
+          await setItemSubject(item, newSubject.trim());
+          updatedSubject = true;
+        }
+      }
     }
 
-    const quickReplyBtn = document.getElementById("btnQuickReply");
-    if (quickReplyBtn) {
-      quickReplyBtn.addEventListener("click", async () => {
-        quickReplyBtn.disabled = true;
-        const rc2 = document.getElementById("responseContainer"); if (rc2) rc2.textContent = "Generating draft...";
-        try {
-          const currentComposeHtml = await getCurrentComposeHtml();
-          const currentDraftHtml = currentComposeHtml || draft || "";
-          if (customEndpointUrl === "") {
-            const userRequest = getVar("quickReplyUserInstruction") || "Generate a concise, professional reply based on the message above.";
-            const prompt =
-              `You have access to setDraftBody. CURRENT_DRAFT_HTML:\n${currentDraftHtml}\n\nINCOMING_EMAIL_FROM: ${name}\nINCOMING_EMAIL_BODY:\n${emailBody}\n\nUSER_INSTRUCTION:\n${userRequest}\n\nReturn ONLY the JSON object when editing as described in the system instruction.`;
+    if (!updatedBody &amp;&amp; !updatedSubject) {
+      return { applied: false, message: "" };
+    }
 
-            const result = await callGeminiAPI(prompt, editSystemInstruction, { timeoutMs: REQUEST_TIMEOUT_MS, allowFunctions: true });
-            const normalized = result &amp;&amp; (result.text || result.functionCall) ? result : normalizeModelResult(result);
+    if (mode === "compose") {
+      const parts = [];
+      if (updatedBody) parts.push("email body");
+      if (updatedSubject) parts.push("subject");
+      const defaultMsg = `Updated ${parts.join(" and ")} in place.`;
+      return { applied: true, message: summaryText || defaultMsg };
+    }
 
-            if (normalized?.functionCall &amp;&amp; normalized.functionCall.name === "setDraftBody") {
-              const html = normalized.functionCall.args?.htmlContent || normalized.functionCall.args?.html || "";
-              if (html) {
-                try {
-                  await applyComposeHtml(html, { createBackup: true });
-                  draft = html;
-                  if (rc2) rc2.textContent = "Draft inserted into compose window.";
-                  showUndoToast();
-                } catch (e) {
-                  // FALLBACK RETAINED: Open in new compose window
-                  log("applyComposeHtml failed in Quick Reply; falling back to openComposeWithHtml: " + (e &amp;&amp; e.message));
-                  draft = html;
-                  const cleaned = sanitizeHtml(html);
-                  openComposeWithHtml(item, cleaned, getSuggestedSubjectFromItem(item));
-                  if (rc2) rc2.textContent = "Draft created (fallback). Opening compose window...";
-                  showUndoToast();
-                }
-              } else throw new Error("functionCall returned no html content");
-            } else {
-              const textFallback = extractModelText(normalized) || "";
-              const item = Office?.context?.mailbox?.item;
-              const applied = await applyAssistantHtmlFromText(textFallback, item);
-              if (applied) {
-                if (rc2) rc2.textContent = "Applied assistant's suggested draft.";
-                try { draft = (await getCurrentComposeHtml()) || draft; } catch (e) { /* ignore error */ }
-              } else {
-                if (textFallback &amp;&amp; /unable to modify|cannot modify|not defined|I am unable to modify|I cannot modify/i.test(textFallback)) {
-                  const parsed = tryParseJsonFromText(textFallback);
-                  if (parsed &amp;&amp; parsed.function === "setDraftBody" &amp;&amp; parsed.args?.htmlContent) {
-                    const html = parsed.args.htmlContent;
-                    try {
-                      await applyComposeHtml(html, { createBackup: true });
-                      draft = html;
-                      if (rc2) rc2.textContent = parsed.explanation || "Draft updated.";
-                      showUndoToast();
-                    } catch (e) {
-                      // FALLBACK RETAINED: Open in new compose window
-                      draft = html;
-                      const cleaned = sanitizeHtml(html);
-                      openComposeWithHtml(item, cleaned, getSuggestedSubjectFromItem(item));
-                      if (rc2) rc2.textContent = "Draft created (fallback). Opening compose window...";
-                      showUndoToast();
-                    }
-                  } else if (textFallback &amp;&amp; textFallback.length > 20) {
-                    const cleanedHtml = sanitizeHtml(removeHtmlFences(textFallback));
-                    try {
-                      await applyComposeHtml(cleanedHtml, { createBackup: true });
-                      draft = cleanedHtml;
-                      if (rc2) rc2.textContent = "Applied assistant's suggested draft.";
-                      showUndoToast();
-                    } catch (e) {
-                      // FALLBACK RETAINED: Open in new compose window
-                      openComposeWithHtml(item, cleanedHtml, getSuggestedSubjectFromItem(item));
-                      draft = cleanedHtml;
-                      if (rc2) rc2.textContent = "Opened compose with assistant's suggestion.";
-                      showUndoToast();
-                    }
-                  } else {
-                    if (rc2) rc2.textContent = "Assistant refused to call the tool and returned no usable draft.";
-                  }
-                } else {
-                  // FINAL FALLBACK RETAINED: Open in new compose window
-                  const text = extractModelText(normalized) || "";
-                  draft = removeHtmlFences(text);
-                  const cleaned = sanitizeHtml(draft);
-                  openComposeWithHtml(item, cleaned, getSuggestedSubjectFromItem(item));
-                  if (rc2) rc2.textContent = "Draft generated. Opening compose...";
-                }
-              }
-            }
-          } else {
-            // CUSTOM ENDPOINT FALLBACK RETAINED: Open in new compose window
-            const resp = await callCustomEndpoint({ fromEmailAddress: name, subject: item.subject || "Unknown", body: emailBody });
-            draft = removeHtmlFences(resp?.response?.answer?.email_draft || "");
-            const cleaned = sanitizeHtml(draft);
-            openComposeWithHtml(item, cleaned, getSuggestedSubjectFromItem(item));
-            if (rc2) rc2.textContent = "Draft generated. Opening compose...";
+    return {
+      applied: true,
+      message: summaryText || "Opened reply form with your generated draft. Pin this pane to keep editing in place.",
+    };
+  }
+
+  /**
+   * Primary / Secondary Quick Action handler (works in BOTH Read mode and Compose mode).
+   * - In Read mode: generates a reply draft and opens Reply (or Reply All).
+   * - In Compose mode: drafts or improves the email directly IN PLACE without opening a new window.
+   * @param {Object} [options]
+   * @param {boolean} [options.replyAll=false]
+   * @param {boolean} [options.polishOnly=false]
+   * @returns {Promise&lt;void>}
+   */
+  async function handleQuickAction(options = {}) {
+    const item = getMailboxItem();
+    const mode = getItemMode(item);
+    if (mode !== "read" &amp;&amp; mode !== "compose") return;
+    if (!hasConfiguredBackend()) {
+      setStatus("Configure your Gemini API key or proxy in Settings first.", { isError: true });
+      return;
+    }
+
+    const primaryBtn = document.getElementById("btnQuickReply");
+    const secondaryBtn = document.getElementById("btnSecondaryAction");
+    if (primaryBtn) primaryBtn.disabled = true;
+    if (secondaryBtn) secondaryBtn.disabled = true;
+
+    const loadVersion = state.loadVersion;
+    const signal = state.abortController?.signal;
+
+    try {
+      const [subject, sender] = await Promise.all([getItemSubject(item), getItemSender(item)]);
+
+      if (mode === "read") {
+        setStatus(options.replyAll ? "Generating Reply All draft..." : "Generating reply draft...");
+        const bodyText = (await getItemBodyText(item)).trim();
+        if (loadVersion !== state.loadVersion) return;
+
+        // Reuse pre-generated draft from custom endpoint if available
+        const customEndpointUrl = getVar("customendpoint_url");
+        if (isConfiguredValue(customEndpointUrl)) {
+          let htmlDraft = state.draft;
+          if (!htmlDraft) {
+            const resp = await callCustomEndpoint(
+              { fromEmailAddress: sender, subject: subject || "Unknown", body: bodyText },
+              signal
+            );
+            htmlDraft = sanitizeHtml(resp?.response?.answer?.email_draft || "");
           }
-        } catch (err) {
-          draft = "&lt;html>&lt;body>&lt;p>Error generating draft. Please try again.&lt;/p>&lt;/body>&lt;/html>";
-          log("Error generating draft: " + (err &amp;&amp; err.message));
-          console.error("Error generating draft", err);
-          if (document.getElementById("responseContainer")) document.getElementById("responseContainer").textContent = "Error generating draft. Please try again.";
-        } finally {
-          quickReplyBtn.disabled = false;
+          if (!htmlDraft) throw new Error("Custom endpoint returned an empty draft.");
+          state.draft = htmlDraft;
+          await openReplyFormFromReadMode(item, htmlDraft, { replyAll: Boolean(options.replyAll) });
+          setStatus("Reply draft opened. Pin this pane to edit the reply in place.");
+          return;
+        }
+
+        const helpdeskPrompt = getVar("helpdeskPrompt") || FALLBACK_HELPDESK_PROMPT;
+        const result = await callGeminiInteractions({
+          input:
+            `INCOMING_EMAIL_FROM: ${sender || "Sender"}\n` +
+            `INCOMING_EMAIL_SUBJECT: ${subject || "(No subject)"}\n` +
+            `INCOMING_EMAIL_BODY:\n${bodyText}\n\n` +
+            "Draft a concise, professional reply using the setDraftBody tool.",
+          systemInstruction: helpdeskPrompt,
+          tools: buildEmailTools({ allowSubject: false }),
+          generationConfig: {
+            tool_choice: { allowed_tools: { mode: "any", tools: ["setDraftBody"] } },
+          },
+          signal,
+        });
+        if (loadVersion !== state.loadVersion) return;
+
+        const outcome = await executeToolCalls(result.functionCalls, { replyAll: Boolean(options.replyAll) });
+        if (outcome.applied) {
+          setStatus(outcome.message);
+        } else if (result.text) {
+          state.draft = sanitizeHtml(plainTextToHtml(result.text));
+          await openReplyFormFromReadMode(item, state.draft, { replyAll: Boolean(options.replyAll) });
+          setStatus("Reply draft opened. Pin this pane to edit the reply in place.");
+        } else {
+          throw new Error("Assistant returned no draft content.");
+        }
+        return;
+      }
+
+      // === COMPOSE MODE: ALWAYS EDIT IN PLACE ===
+      setStatus(options.polishOnly ? "Polishing draft in place..." : "Updating draft in place...");
+      const fullHtml = await getItemBodyHtml(item);
+      if (loadVersion !== state.loadVersion) return;
+
+      const { draftHtml, quotedThreadHtml } = splitComposeBody(fullHtml);
+      const draftPlain = htmlToPlainText(draftHtml);
+      const threadPlain = htmlToPlainText(quotedThreadHtml);
+
+      let taskInstruction;
+      if (options.polishOnly) {
+        taskInstruction = draftPlain
+          ? "Tighten, polish, and clarify the CURRENT_DRAFT_HTML for clarity and conciseness while keeping the same intent. Apply the update via setDraftBody."
+          : "Draft a concise, professional email based on the subject and quoted thread. Apply it via setDraftBody.";
+      } else if (draftPlain) {
+        taskInstruction =
+          "Improve the clarity, structure, and professionalism of CURRENT_DRAFT_HTML while preserving the author's intent. Apply the update via setDraftBody.";
+      } else if (threadPlain) {
+        taskInstruction =
+          "Draft a helpful, professional reply to the QUOTED_EMAIL_THREAD below. Apply the reply via setDraftBody (do not repeat the quoted thread).";
+      } else {
+        taskInstruction =
+          "Draft a concise, professional email based on the CURRENT_SUBJECT. Apply it via setDraftBody.";
+      }
+
+      const customEndpointUrl = getVar("customendpoint_url");
+      if (isConfiguredValue(customEndpointUrl) &amp;&amp; !draftPlain &amp;&amp; threadPlain) {
+        const resp = await callCustomEndpoint(
+          { fromEmailAddress: sender, subject: subject || "Unknown", body: threadPlain },
+          signal
+        );
+        if (loadVersion !== state.loadVersion) return;
+        const htmlDraft = sanitizeHtml(resp?.response?.answer?.email_draft || "");
+        if (!htmlDraft) throw new Error("Custom endpoint returned an empty draft.");
+        await applyComposeHtml(htmlDraft, { createBackup: true, preserveQuotedThread: true });
+        setStatus("Draft inserted in place.");
+        return;
+      }
+
+      const contextSections = [
+        `CURRENT_SUBJECT: ${subject || "(No subject)"}`,
+        draftHtml ? `CURRENT_DRAFT_HTML:\n${draftHtml}` : "CURRENT_DRAFT_HTML: (empty)",
+      ];
+      if (threadPlain) {
+        contextSections.push(`QUOTED_EMAIL_THREAD (read-only context, do not repeat):\n${threadPlain}`);
+      }
+      contextSections.push(`TASK:\n${taskInstruction}`);
+
+      const result = await callGeminiInteractions({
+        input: contextSections.join("\n\n"),
+        systemInstruction: getVar("helpdeskPrompt") || FALLBACK_HELPDESK_PROMPT,
+        tools: buildEmailTools({ allowSubject: !subject }),
+        generationConfig: {
+          tool_choice: { allowed_tools: { mode: "any", tools: ["setDraftBody"] } },
+        },
+        signal,
+      });
+      if (loadVersion !== state.loadVersion) return;
+
+      const outcome = await executeToolCalls(result.functionCalls);
+      if (outcome.applied) {
+        setStatus(outcome.message);
+      } else if (result.text) {
+        await applyComposeHtml(result.text, { createBackup: true, preserveQuotedThread: true });
+        setStatus("Draft updated in place.");
+      } else {
+        throw new Error("Assistant returned no draft content.");
+      }
+    } catch (err) {
+      if (err?.name === "AbortError" || loadVersion !== state.loadVersion) return;
+      log(`Quick action error: ${err?.message || err}`);
+      setStatus(`Error: ${err?.message || "Could not generate draft."}`, { isError: true });
+    } finally {
+      if (loadVersion === state.loadVersion) {
+        if (primaryBtn) primaryBtn.disabled = false;
+        if (secondaryBtn) secondaryBtn.disabled = false;
+      }
+    }
+  }
+
+  /**
+   * Handle user chat query.
+   * Uses native Gemini Interactions API function calling (auto mode) so the model can
+   * either answer questions directly OR edit the draft/subject in place without rigid
+   * keyword filters blocking legitimate edit requests.
+   * @returns {Promise&lt;void>}
+   */
+  async function handleChatQuery() {
+    const inputEl = document.getElementById("chatInput");
+    const sendBtn = document.getElementById("chatSendBtn");
+    if (!inputEl || !sendBtn) return;
+
+    const userQuery = inputEl.value.trim();
+    if (!userQuery || state.sending) return;
+
+    if (!hasConfiguredBackend()) {
+      appendMessage("Please configure your Gemini API key or proxy in Settings first.", "ai");
+      return;
+    }
+
+    const item = getMailboxItem();
+    const mode = getItemMode(item);
+    const loadVersion = state.loadVersion;
+    const signal = state.abortController?.signal;
+
+    state.sending = true;
+    sendBtn.disabled = true;
+    inputEl.disabled = true;
+    inputEl.value = "";
+
+    appendMessage(userQuery, "user");
+    const thinkingEl = appendMessage("Thinking...", "ai", { loading: true });
+
+    try {
+      const contextParts = [];
+
+      if (mode === "compose") {
+        const [fullHtml, subject] = await Promise.all([getItemBodyHtml(item), getItemSubject(item)]);
+        const { draftHtml, quotedThreadHtml } = splitComposeBody(fullHtml);
+        const threadPlain = htmlToPlainText(quotedThreadHtml);
+
+        contextParts.push("OUTLOOK_MODE: Compose (you CAN edit the draft and subject directly in place).");
+        contextParts.push(`CURRENT_SUBJECT: ${subject || "(No subject)"}`);
+        contextParts.push(
+          draftHtml ? `CURRENT_DRAFT_HTML:\n${draftHtml}` : "CURRENT_DRAFT_HTML: (empty)"
+        );
+        if (threadPlain) {
+          contextParts.push(`QUOTED_EMAIL_THREAD (read-only context, do not repeat in setDraftBody):\n${threadPlain}`);
+        }
+      } else if (mode === "read") {
+        const [bodyText, subject, sender] = await Promise.all([
+          getItemBodyText(item),
+          getItemSubject(item),
+          getItemSender(item),
+        ]);
+        contextParts.push(
+          "OUTLOOK_MODE: Read (received message is read-only; calling setDraftBody opens a reply draft)."
+        );
+        contextParts.push(`INCOMING_EMAIL_FROM: ${sender || "Sender"}`);
+        contextParts.push(`INCOMING_EMAIL_SUBJECT: ${subject || "(No subject)"}`);
+        contextParts.push(`INCOMING_EMAIL_BODY:\n${bodyText.trim()}`);
+        if (state.draft) {
+          contextParts.push(`LAST_SUGGESTED_DRAFT_HTML:\n${state.draft}`);
+        }
+      }
+
+      const historyText = formatConversationHistory();
+      const promptInput = `${contextParts.join("\n\n")}\n\n${historyText}USER_MESSAGE:\n${userQuery}`;
+      const systemInstruction = getVar("chatSystemPrompt") || FALLBACK_CHAT_SYSTEM_PROMPT;
+
+      const result = await callGeminiInteractions({
+        input: promptInput,
+        systemInstruction,
+        tools: mode === "compose" || mode === "read" ? buildEmailTools({ allowSubject: mode === "compose" }) : undefined,
+        signal,
+      });
+
+      if (loadVersion !== state.loadVersion) return;
+
+      let replyMessage = "";
+      if (result.functionCalls.length > 0) {
+        const outcome = await executeToolCalls(result.functionCalls);
+        if (outcome.applied) {
+          replyMessage = outcome.message;
+          setStatus(outcome.message);
+        }
+      }
+
+      if (!replyMessage) {
+        replyMessage = result.text || "I couldn't generate a response. Please try rephrasing.";
+      }
+
+      if (thinkingEl) {
+        thinkingEl.classList.remove("loading");
+        thinkingEl.textContent = replyMessage;
+      }
+
+      recordConversationTurn("user", userQuery);
+      recordConversationTurn("assistant", replyMessage);
+    } catch (err) {
+      if (err?.name === "AbortError" || loadVersion !== state.loadVersion) return;
+      log(`Chat error: ${err?.message || err}`);
+      if (thinkingEl) {
+        thinkingEl.classList.remove("loading");
+        thinkingEl.textContent = `Error: ${err?.message || "Could not connect to the assistant."}`;
+      }
+    } finally {
+      if (loadVersion === state.loadVersion) {
+        state.sending = false;
+        sendBtn.disabled = false;
+        inputEl.disabled = false;
+        inputEl.focus();
+        const history = document.getElementById("chatHistory");
+        if (history) history.scrollTop = history.scrollHeight;
+      }
+    }
+  }
+
+  /* ============================
+     Item Lifecycle (Sticky / Pinnable Task Pane)
+     ============================ */
+
+  /**
+   * Load and initialize UI state for the currently selected or composed Outlook item.
+   * Safe to invoke repeatedly whenever Office.EventType.ItemChanged fires in a pinned pane.
+   * @returns {Promise&lt;void>}
+   */
+  async function loadCurrentItem() {
+    // Cancel any in-flight requests from the previous email
+    if (state.abortController) {
+      state.abortController.abort();
+    }
+    state.loadVersion += 1;
+    const loadVersion = state.loadVersion;
+    state.abortController = new AbortController();
+    state.draft = "";
+    state.sending = false;
+    clearChatHistory();
+    composeBackupStore.clear();
+
+    const item = getMailboxItem();
+    const mode = getItemMode(item);
+    state.mode = mode;
+    updateModeBadge(mode);
+
+    const sentimentCard = document.getElementById("sentimentContent");
+    const primaryBtn = document.getElementById("btnQuickReply");
+    const secondaryBtn = document.getElementById("btnSecondaryAction");
+    const actionHint = document.getElementById("actionHint");
+    const chatDetails = document.getElementById("chatDetails");
+    const chatInput = document.getElementById("chatInput");
+    const chatSendBtn = document.getElementById("chatSendBtn");
+
+    if (chatInput) chatInput.disabled = false;
+    if (chatSendBtn) chatSendBtn.disabled = false;
+
+    if (mode === "none") {
+      sentimentCard?.classList.add("hidden");
+      if (primaryBtn) {
+        primaryBtn.disabled = true;
+        primaryBtn.textContent = "Quick Reply";
+      }
+      if (secondaryBtn) secondaryBtn.classList.add("hidden");
+      if (actionHint) actionHint.textContent = "Select an email or open a draft to begin.";
+      setStatus("No message selected. Pin this pane to keep it open as you move between emails.");
+      return;
+    }
+
+    if (mode === "unsupported") {
+      sentimentCard?.classList.add("hidden");
+      if (primaryBtn) primaryBtn.disabled = true;
+      if (secondaryBtn) secondaryBtn.classList.add("hidden");
+      if (actionHint) actionHint.textContent = "Only email messages are supported.";
+      setStatus("This add-in works with email messages (Read and Compose).");
+      return;
+    }
+
+    if (mode === "read") {
+      log("Initialized READ mode.");
+      sentimentCard?.classList.remove("hidden");
+      setMetaData("…", "…", "…");
+      if (primaryBtn) {
+        primaryBtn.disabled = false;
+        primaryBtn.textContent = "Quick Reply";
+      }
+      if (secondaryBtn) {
+        secondaryBtn.classList.remove("hidden");
+        secondaryBtn.disabled = false;
+        secondaryBtn.textContent = "Reply All";
+      }
+      if (actionHint) {
+        actionHint.textContent = "Opens a reply draft. Pin the pane to keep editing in place once composing.";
+      }
+      if (chatInput) {
+        chatInput.placeholder = "Ask about this email or draft a reply...";
+      }
+      await analyzeReadEmail(item, loadVersion, state.abortController.signal);
+      return;
+    }
+
+    // COMPOSE MODE
+    log("Initialized COMPOSE mode (in-place editing active).");
+    sentimentCard?.classList.add("hidden");
+    if (primaryBtn) {
+      primaryBtn.disabled = false;
+      primaryBtn.textContent = "Generate / Improve Draft";
+    }
+    if (secondaryBtn) {
+      secondaryBtn.classList.remove("hidden");
+      secondaryBtn.disabled = false;
+      secondaryBtn.textContent = "Polish &amp; Shorten";
+    }
+    if (actionHint) {
+      actionHint.textContent = "Edits your current email directly in place — no extra windows opened.";
+    }
+    if (chatDetails) {
+      chatDetails.open = true;
+    }
+    if (chatInput) {
+      chatInput.placeholder = "e.g. Make it shorter, friendlier, or change the subject...";
+    }
+    if (!hasConfiguredBackend()) {
+      setStatus("Configure your Gemini API key or proxy in Settings (gear icon) to edit drafts in place.");
+    } else {
+      setStatus("Ready — use an action or chat to edit this email directly in place.");
+    }
+  }
+
+  /**
+   * Handle Outlook's ItemChanged event for pinned task panes.
+   */
+  function handleItemChanged() {
+    log("ItemChanged event received — refreshing pane context.");
+    loadCurrentItem();
+  }
+
+  /* ============================
+     One-Time UI Event Wiring
+     ============================ */
+
+  /**
+   * Populate the Settings dialog fields with current config values.
+   */
+  function populateSettingsForm() {
+    const apiKeyInput = document.getElementById("settingApiKey");
+    const modelInput = document.getElementById("settingModel");
+    const proxyInput = document.getElementById("settingProxyUrl");
+    const customInput = document.getElementById("settingCustomUrl");
+
+    const apiKey = getVar("google_api_key");
+    if (apiKeyInput) apiKeyInput.value = isConfiguredValue(apiKey) ? apiKey : "";
+    if (modelInput) modelInput.value = getVar("model") || DEFAULT_MODEL;
+    const proxyUrl = getVar("proxy_gen_endpoint");
+    if (proxyInput) proxyInput.value = isConfiguredValue(proxyUrl) ? proxyUrl : "";
+    const customUrl = getVar("customendpoint_url");
+    if (customInput) customInput.value = isConfiguredValue(customUrl) ? customUrl : "";
+  }
+
+  /**
+   * Wire all DOM event listeners once.
+   */
+  function wireUiOnce() {
+    if (state.uiWired || typeof document === "undefined") return;
+    state.uiWired = true;
+
+    const primaryBtn = document.getElementById("btnQuickReply");
+    if (primaryBtn) {
+      primaryBtn.addEventListener("click", () => handleQuickAction({ replyAll: false, polishOnly: false }));
+    }
+
+    const secondaryBtn = document.getElementById("btnSecondaryAction");
+    if (secondaryBtn) {
+      secondaryBtn.addEventListener("click", () => {
+        if (state.mode === "read") {
+          handleQuickAction({ replyAll: true });
+        } else if (state.mode === "compose") {
+          handleQuickAction({ polishOnly: true });
         }
       });
     }
-  } else if (isComposeMode) {
-    log("COMPOSE mode");
-    document.getElementById("sentimentContent")?.classList.add("hidden");
-    document.getElementById("btnQuickReply")?.setAttribute("disabled","true");
-    const rc = document.getElementById("responseContainer"); if (rc) rc.innerHTML = "Use the chat panel to modify the draft.";
-  } else {
-    log("Unsupported mode");
-    document.getElementById("sentimentContent")?.classList.add("hidden");
-    document.getElementById("btnQuickReply")?.setAttribute("disabled","true");
-    const rc = document.getElementById("responseContainer"); if (rc) rc.textContent = "This add-in only works with email messages.";
+
+    const undoBtn = document.getElementById("btnUndoDraft");
+    if (undoBtn) {
+      undoBtn.addEventListener("click", async () => {
+        const ok = await composeBackupStore.restoreBackup();
+        setStatus(ok ? "Previous draft restored in place." : "No backup available to restore.", { isError: !ok });
+      });
+    }
+
+    const sendBtn = document.getElementById("chatSendBtn");
+    if (sendBtn) {
+      sendBtn.addEventListener("click", handleChatQuery);
+    }
+
+    const chatInput = document.getElementById("chatInput");
+    if (chatInput) {
+      chatInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" &amp;&amp; !e.shiftKey) {
+          e.preventDefault();
+          handleChatQuery();
+        }
+      });
+    }
+
+    const clearChatBtn = document.getElementById("btnClearChat");
+    if (clearChatBtn) {
+      clearChatBtn.addEventListener("click", () => {
+        clearChatHistory();
+        announceStatus("Chat history cleared.");
+      });
+    }
+
+    // Native &lt;dialog> for Help (works reliably inside Outlook's sandboxed iframe)
+    const helpBtn = document.getElementById("btnHelp");
+    const helpDialog = document.getElementById("helpDialog");
+    const closeHelpBtn = document.getElementById("btnCloseHelp");
+    if (helpBtn &amp;&amp; helpDialog) {
+      helpBtn.addEventListener("click", () => {
+        if (typeof helpDialog.showModal === "function") helpDialog.showModal();
+        else helpDialog.setAttribute("open", "");
+      });
+    }
+    if (closeHelpBtn &amp;&amp; helpDialog) {
+      closeHelpBtn.addEventListener("click", () => {
+        if (typeof helpDialog.close === "function") helpDialog.close();
+        else helpDialog.removeAttribute("open");
+      });
+    }
+
+    // Native &lt;dialog> for Settings
+    const settingsBtn = document.getElementById("btnSettings");
+    const settingsDialog = document.getElementById("settingsDialog");
+    const settingsForm = document.getElementById("settingsForm");
+    const closeSettingsBtn = document.getElementById("btnCloseSettings");
+    const resetSettingsBtn = document.getElementById("btnResetSettings");
+
+    if (settingsBtn &amp;&amp; settingsDialog) {
+      settingsBtn.addEventListener("click", () => {
+        populateSettingsForm();
+        if (typeof settingsDialog.showModal === "function") settingsDialog.showModal();
+        else settingsDialog.setAttribute("open", "");
+      });
+    }
+    if (closeSettingsBtn &amp;&amp; settingsDialog) {
+      closeSettingsBtn.addEventListener("click", () => {
+        if (typeof settingsDialog.close === "function") settingsDialog.close();
+        else settingsDialog.removeAttribute("open");
+      });
+    }
+    if (settingsForm &amp;&amp; settingsDialog) {
+      settingsForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        saveLocalSettings({
+          google_api_key: document.getElementById("settingApiKey")?.value || "",
+          model: document.getElementById("settingModel")?.value || "",
+          proxy_gen_endpoint: document.getElementById("settingProxyUrl")?.value || "",
+          customendpoint_url: document.getElementById("settingCustomUrl")?.value || "",
+        });
+        if (typeof settingsDialog.close === "function") settingsDialog.close();
+        else settingsDialog.removeAttribute("open");
+        setStatus("Settings saved. Refreshing current item...");
+        loadCurrentItem();
+      });
+    }
+    if (resetSettingsBtn &amp;&amp; settingsDialog) {
+      resetSettingsBtn.addEventListener("click", () => {
+        saveLocalSettings({});
+        populateSettingsForm();
+        setStatus("Local settings cleared; using config.json defaults.");
+      });
+    }
   }
-});
 
-/* ============================
-   Helpers used above
-   ============================ */
+  /* ============================
+     Bootstrap (Office.onReady)
+     ============================ */
 
-/**
- * Register theme change handler if available.
- */
-function registerThemeChangeHandler() {
-  try {
-    const mailbox = window.Office?.context?.mailbox;
-    if (!mailbox || !window.Office.EventType?.OfficeThemeChanged) return;
-    mailbox.addHandlerAsync(Office.EventType.OfficeThemeChanged, (eventArgs) => {
-      applyOfficeThemeVars(eventArgs?.officeTheme);
-    }, (result) => {
-      if (result &amp;&amp; result.status === Office.AsyncResultStatus.Failed) {
-        console.error("Failed to register theme change handler:", result.error &amp;&amp; result.error.message);
-      } else {
-        try { const currentTheme = mailbox.officeTheme; if (currentTheme) applyOfficeThemeVars(currentTheme); } catch (e) { /* ignore error */ }
-        console.debug("Theme change handler registered.");
+  if (typeof document !== "undefined") {
+    document.addEventListener("DOMContentLoaded", () => {
+      wireUiOnce();
+    });
+  }
+
+  if (typeof root.Office !== "undefined" &amp;&amp; typeof root.Office.onReady === "function") {
+    root.Office.onReady(async (info) => {
+      log(`Office.js ready (${info?.host || "unknown"} / ${info?.platform || "unknown"})`);
+      wireUiOnce();
+
+      try {
+        await loadConfig("config/config.json");
+        log("Loaded config/config.json");
+      } catch (err) {
+        log(`Config load warning: ${err?.message || err}`);
       }
-    });
-  } catch (e) { console.warn("registerThemeChangeHandler not available", e); }
-}
 
-/**
- * Show undo toast after automatic draft update.
- */
-function showUndoToast() {
-  let toast = document.getElementById("undoToast");
-  if (!toast) {
-    toast = document.createElement("div"); toast.id = "undoToast"; toast.className = "card";
-    toast.style.position = "fixed"; toast.style.right = "16px"; toast.style.bottom = "16px"; toast.style.zIndex = 9999;
-    const text = document.createElement("div"); text.textContent = "Draft updated. ";
-    const undoBtn = document.createElement("button"); undoBtn.textContent = "Undo"; undoBtn.className = "primary";
-    undoBtn.addEventListener("click", async () => {
-      const ok = await composeBackupStore.restoreBackup();
-      if (ok) showError("Draft restored."); else showError("No backup available.");
-      cleanup();
+      try {
+        if (Office.context?.officeTheme) {
+          applyOfficeThemeVars(Office.context.officeTheme);
+        }
+        registerThemeChangeHandler();
+      } catch (_err) {
+        /* ignore theme registration failure */
+      }
+
+      // Register ItemChanged handler so pinned ("sticky") task panes stay in sync across emails
+      try {
+        const mailbox = Office.context?.mailbox;
+        if (mailbox &amp;&amp; typeof mailbox.addHandlerAsync === "function" &amp;&amp; Office.EventType?.ItemChanged) {
+          mailbox.addHandlerAsync(Office.EventType.ItemChanged, handleItemChanged, (asyncResult) => {
+            if (asyncResult.status === Office.AsyncResultStatus.Succeeded) {
+              log("Registered ItemChanged handler for pinned task pane.");
+            } else {
+              log(`Failed to register ItemChanged handler: ${asyncResult.error?.message || "unknown"}`);
+            }
+          });
+        }
+      } catch (err) {
+        log(`ItemChanged registration unavailable: ${err?.message || err}`);
+      }
+
+      await loadCurrentItem();
     });
-    const cleanup = () => { if (toast &amp;&amp; toast.parentNode) toast.parentNode.removeChild(toast); };
-    toast.appendChild(text); toast.appendChild(undoBtn); document.body.appendChild(toast);
-    setTimeout(cleanup, 30000);
   }
-}</code></pre>
+
+  /* ============================
+     Exports (for automated unit tests)
+     ============================ */
+
+  const exportedApi = {
+    DEFAULT_INTERACTIONS_ENDPOINT,
+    DEFAULT_MODEL,
+    DEFAULT_PROXY_ENDPOINT,
+    isConfiguredValue,
+    removeHtmlFences,
+    extractBodyFragment,
+    isSafeHref,
+    sanitizeHtml,
+    plainTextToHtml,
+    htmlToPlainText,
+    splitComposeBody,
+    getItemMode,
+    buildEmailTools,
+    parseInteractionsResponse,
+    isRetriableStatus,
+    callGeminiInteractions,
+    applyComposeHtml,
+    executeToolCalls,
+    loadConfig,
+    configMap,
+    state,
+    composeBackupStore,
+  };
+
+  root.__COMMS_ASSIST__ = exportedApi;
+  if (typeof module !== "undefined" &amp;&amp; module.exports) {
+    module.exports = exportedApi;
+  }
+})(typeof globalThis !== "undefined" ? globalThis : window);
+</code></pre>
         </article>
     </section>
 
@@ -1491,13 +2155,13 @@ function showUndoToast() {
 </div>
 
 <nav>
-    <h2><a href="index.html">Home</a></h2><h3>Global</h3><ul><li><a href="global.html#appendMessage">appendMessage</a></li><li><a href="global.html#applyAssistantHtmlFromText">applyAssistantHtmlFromText</a></li><li><a href="global.html#applyComposeHtml">applyComposeHtml</a></li><li><a href="global.html#applyOfficeThemeVars">applyOfficeThemeVars</a></li><li><a href="global.html#callCustomEndpoint">callCustomEndpoint</a></li><li><a href="global.html#callGeminiAPI">callGeminiAPI</a></li><li><a href="global.html#capHistory">capHistory</a></li><li><a href="global.html#composeBackupStore">composeBackupStore</a></li><li><a href="global.html#configMap">configMap</a></li><li><a href="global.html#draft">draft</a></li><li><a href="global.html#editSystemInstruction">editSystemInstruction</a></li><li><a href="global.html#extractHtmlFromToolCode">extractHtmlFromToolCode</a></li><li><a href="global.html#extractModelText">extractModelText</a></li><li><a href="global.html#fetchWithTimeout">fetchWithTimeout</a></li><li><a href="global.html#getCurrentComposeHtml">getCurrentComposeHtml</a></li><li><a href="global.html#getEmailBody">getEmailBody</a></li><li><a href="global.html#getSuggestedSubjectFromItem">getSuggestedSubjectFromItem</a></li><li><a href="global.html#getVar">getVar</a></li><li><a href="global.html#handleChatQuery">handleChatQuery</a></li><li><a href="global.html#isRetriableStatus">isRetriableStatus</a></li><li><a href="global.html#loadConfig">loadConfig</a></li><li><a href="global.html#log">log</a></li><li><a href="global.html#normalizeModelResult">normalizeModelResult</a></li><li><a href="global.html#openComposeWithHtml">openComposeWithHtml</a></li><li><a href="global.html#registerThemeChangeHandler">registerThemeChangeHandler</a></li><li><a href="global.html#removeHtmlFences">removeHtmlFences</a></li><li><a href="global.html#sanitizeHtml">sanitizeHtml</a></li><li><a href="global.html#setMetaDataLocal">setMetaDataLocal</a></li><li><a href="global.html#showError">showError</a></li><li><a href="global.html#showUndoToast">showUndoToast</a></li><li><a href="global.html#tryParseJsonFromText">tryParseJsonFromText</a></li></ul>
+    <h2><a href="index.html">Home</a></h2>
 </nav>
 
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc/jsdoc">JSDoc 4.0.4</a> on Fri Oct 03 2025 22:05:22 GMT+0100 (British Summer Time)
+    Documentation generated by <a href="https://github.com/jsdoc/jsdoc">JSDoc 4.0.5</a> on Tue Dec 15 2026 18:49:58 GMT+0000 (GMT+00:00)
 </footer>
 
 <script> prettyPrint(); </script>
