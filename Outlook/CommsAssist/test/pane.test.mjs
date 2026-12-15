@@ -227,8 +227,8 @@ test("executeToolCalls edits Compose body and subject in place without opening n
   api.state.mode = "compose";
 
   const outcome = await api.executeToolCalls([
-    { name: "setDraftBody", args: { htmlContent: "<p>New polished draft</p>", summary: "Polished draft." } },
     { name: "setSubject", args: { subject: "Updated Subject" } },
+    { name: "setDraftBody", args: { htmlContent: "<p>New polished draft</p>", summary: "Polished draft." } },
   ]);
 
   assert.equal(outcome.applied, true);

@@ -1461,6 +1461,12 @@
     let updatedSubject = false;
     let summaryText = "";
 
+    if (mode === "compose" && functionCalls.some((fc) =>
+      fc.name === "setDraftBody" || fc.name === "setSubject"
+    )) {
+      await composeBackupStore.saveBackup();
+    }
+
     for (const fc of functionCalls) {
       if (fc.name === "setDraftBody") {
         const html = fc.args?.htmlContent || fc.args?.html || fc.args?.body || "";
@@ -1468,7 +1474,7 @@
         if (fc.args?.summary) summaryText = String(fc.args.summary);
 
         if (mode === "compose") {
-          await applyComposeHtml(html, { createBackup: true, preserveQuotedThread: true });
+          await applyComposeHtml(html, { createBackup: false, preserveQuotedThread: true });
           updatedBody = true;
         } else if (mode === "read") {
           state.draft = sanitizeHtml(plainTextToHtml(html));
@@ -1478,7 +1484,6 @@
       } else if (fc.name === "setSubject" && mode === "compose") {
         const newSubject = fc.args?.subject;
         if (typeof newSubject === "string" && newSubject.trim()) {
-          if (!updatedBody) await composeBackupStore.saveBackup();
           await setItemSubject(item, newSubject.trim());
           updatedSubject = true;
         }
