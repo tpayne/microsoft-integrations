@@ -21,6 +21,7 @@
     "@linthtml/linthtml": "^0.10.2",
     "@types/office-js": "^1.0.618",
     "@types/office-runtime": "^1.0.40",
+    "ajv": "^8.17.1",
     "eslint": "^10.17.0",
     "eslint-plugin-office-addins": "^5.0.1",
     "globals": "^17.15.0",
@@ -32,7 +33,8 @@
     "office-addin-dev-certs": "^3.0.1",
     "office-addin-lint": "^4.0.1",
     "office-addin-manifest": "^3.0.1",
-    "office-addin-prettier-config": "^3.0.1"
+    "office-addin-prettier-config": "^3.0.1",
+    "typescript": "^5.9.3"
   },
   "prettier": "office-addin-prettier-config",
   "license": "MIT",
