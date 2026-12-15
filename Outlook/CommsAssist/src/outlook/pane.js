@@ -1215,26 +1215,6 @@
   }
 
   /**
-   * Update mode pill badge in the header.
-   * @param {'none'|'unsupported'|'read'|'compose'} mode
-   */
-  function updateModeBadge(mode) {
-    const badge = document.getElementById("modeBadge");
-    if (!badge) return;
-    badge.classList.remove("mode-read", "mode-compose", "mode-idle");
-    if (mode === "compose") {
-      badge.textContent = "Compose · In-Place";
-      badge.classList.add("mode-compose");
-    } else if (mode === "read") {
-      badge.textContent = "Read Mode";
-      badge.classList.add("mode-read");
-    } else {
-      badge.textContent = "Standby";
-      badge.classList.add("mode-idle");
-    }
-  }
-
-  /**
    * Append a message bubble to the chat history DOM.
    * @param {string} text
    * @param {'user'|'ai'} sender
@@ -1517,9 +1497,7 @@
     }
 
     const primaryBtn = document.getElementById("btnQuickReply");
-    const secondaryBtn = document.getElementById("btnSecondaryAction");
     if (primaryBtn) primaryBtn.disabled = true;
-    if (secondaryBtn) secondaryBtn.disabled = true;
 
     const loadVersion = state.loadVersion;
     const signal = state.abortController?.signal;
@@ -1528,7 +1506,7 @@
       const [subject, sender] = await Promise.all([getItemSubject(item), getItemSender(item)]);
 
       if (mode === "read") {
-        setStatus(options.replyAll ? "Generating Reply All draft..." : "Generating reply draft...");
+        setStatus("Generating draft...");
         const bodyText = (await getItemBodyText(item)).trim();
         if (loadVersion !== state.loadVersion) return;
 
@@ -1654,7 +1632,6 @@
     } finally {
       if (loadVersion === state.loadVersion) {
         if (primaryBtn) primaryBtn.disabled = false;
-        if (secondaryBtn) secondaryBtn.disabled = false;
       }
     }
   }
@@ -1802,11 +1779,9 @@
     const item = getMailboxItem();
     const mode = getItemMode(item);
     state.mode = mode;
-    updateModeBadge(mode);
 
     const sentimentCard = document.getElementById("sentimentContent");
     const primaryBtn = document.getElementById("btnQuickReply");
-    const secondaryBtn = document.getElementById("btnSecondaryAction");
     const actionHint = document.getElementById("actionHint");
     const chatDetails = document.getElementById("chatDetails");
     const chatInput = document.getElementById("chatInput");
@@ -1821,7 +1796,6 @@
         primaryBtn.disabled = true;
         primaryBtn.textContent = "Quick Reply";
       }
-      if (secondaryBtn) secondaryBtn.classList.add("hidden");
       if (actionHint) actionHint.textContent = "Select an email or open a draft to begin.";
       setStatus("No message selected. Pin this pane to keep it open as you move between emails.");
       return;
@@ -1830,9 +1804,8 @@
     if (mode === "unsupported") {
       sentimentCard?.classList.add("hidden");
       if (primaryBtn) primaryBtn.disabled = true;
-      if (secondaryBtn) secondaryBtn.classList.add("hidden");
       if (actionHint) actionHint.textContent = "Only email messages are supported.";
-      setStatus("This add-in works with email messages (Read and Compose).");
+      setStatus("This add-in only works with email messages.");
       return;
     }
 
@@ -1844,16 +1817,11 @@
         primaryBtn.disabled = false;
         primaryBtn.textContent = "Quick Reply";
       }
-      if (secondaryBtn) {
-        secondaryBtn.classList.remove("hidden");
-        secondaryBtn.disabled = false;
-        secondaryBtn.textContent = "Reply All";
-      }
       if (actionHint) {
-        actionHint.textContent = "Opens a reply draft. Pin the pane to keep editing in place once composing.";
+        actionHint.textContent = "Opens a reply-all with a suggested draft.";
       }
       if (chatInput) {
-        chatInput.placeholder = "Ask about this email or draft a reply...";
+        chatInput.placeholder = "Ask a question...";
       }
       await analyzeReadEmail(item, loadVersion, state.abortController.signal);
       return;
@@ -1864,26 +1832,21 @@
     sentimentCard?.classList.add("hidden");
     if (primaryBtn) {
       primaryBtn.disabled = false;
-      primaryBtn.textContent = "Generate / Improve Draft";
-    }
-    if (secondaryBtn) {
-      secondaryBtn.classList.remove("hidden");
-      secondaryBtn.disabled = false;
-      secondaryBtn.textContent = "Polish & Shorten";
+      primaryBtn.textContent = "Generate Draft";
     }
     if (actionHint) {
-      actionHint.textContent = "Edits your current email directly in place — no extra windows opened.";
+      actionHint.textContent = "Updates your current draft in place.";
     }
     if (chatDetails) {
       chatDetails.open = true;
     }
     if (chatInput) {
-      chatInput.placeholder = "e.g. Make it shorter, friendlier, or change the subject...";
+      chatInput.placeholder = "Ask a question or edit the draft...";
     }
     if (!hasConfiguredBackend()) {
-      setStatus("Configure your Gemini API key or proxy in Settings (gear icon) to edit drafts in place.");
+      setStatus("Configure your Gemini API key or proxy in Settings to edit drafts in place.");
     } else {
-      setStatus("Ready — use an action or chat to edit this email directly in place.");
+      setStatus("Use Generate Draft or the chat panel to edit this email in place.");
     }
   }
 
@@ -1926,18 +1889,7 @@
 
     const primaryBtn = document.getElementById("btnQuickReply");
     if (primaryBtn) {
-      primaryBtn.addEventListener("click", () => handleQuickAction({ replyAll: false, polishOnly: false }));
-    }
-
-    const secondaryBtn = document.getElementById("btnSecondaryAction");
-    if (secondaryBtn) {
-      secondaryBtn.addEventListener("click", () => {
-        if (state.mode === "read") {
-          handleQuickAction({ replyAll: true });
-        } else if (state.mode === "compose") {
-          handleQuickAction({ polishOnly: true });
-        }
-      });
+      primaryBtn.addEventListener("click", () => handleQuickAction({ replyAll: true, polishOnly: false }));
     }
 
     const undoBtn = document.getElementById("btnUndoDraft");
@@ -1960,14 +1912,6 @@
           e.preventDefault();
           handleChatQuery();
         }
-      });
-    }
-
-    const clearChatBtn = document.getElementById("btnClearChat");
-    if (clearChatBtn) {
-      clearChatBtn.addEventListener("click", () => {
-        clearChatHistory();
-        announceStatus("Chat history cleared.");
       });
     }
 
