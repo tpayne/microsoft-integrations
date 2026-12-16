@@ -34,7 +34,7 @@
     "office-addin-lint": "^4.0.1",
     "office-addin-manifest": "^3.0.1",
     "office-addin-prettier-config": "^3.0.1",
-    "typescript": "^5.9.3"
+    "typescript": "^7.0.0"
   },
   "prettier": "office-addin-prettier-config",
   "license": "MIT",
