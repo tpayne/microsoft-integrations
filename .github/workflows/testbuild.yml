@@ -46,7 +46,7 @@ jobs:
           docker build . --file Dockerfile --tag comms-assist-build:latest
 
       - name: Run Trivy vulnerability scanner
-        uses: aquasecurity/trivy-action@0.35.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: 'comms-assist-build:latest'
           format: 'table'
